@@ -6,6 +6,7 @@
 #   .\build.ps1 -Zip               # publish and zip as TextFix-win-x64.zip
 #   .\build.ps1 -Run               # publish and start the agent
 #   .\build.ps1 -Rid win-arm64     # publish for another target
+#   .\build.ps1 -Version 1.2.0     # stamp a version (default: the one in TextFix.csproj)
 #
 # The target is a .NET runtime identifier, so adding a platform is a matter of passing a new
 # -Rid here and adding one entry to the release workflow matrix. Everything downstream - the
@@ -19,7 +20,8 @@ param(
     [switch]$Zip,
     [switch]$Run,
     [string]$Rid = "win-x64",
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,8 +40,15 @@ if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     throw "dotnet was not found. Install the .NET 10 SDK: https://dotnet.microsoft.com/download"
 }
 
+# The release workflow passes the tag version, as it does for Linux and macOS.
+$versionArgs = @()
+if ($Version) {
+    if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$') { throw "Invalid version: $Version" }
+    $versionArgs = @("-p:Version=$Version")
+}
+
 Write-Host "Publishing $Configuration for $Rid to $output" -ForegroundColor Cyan
-dotnet publish $project -c $Configuration -r $Rid -o $output --nologo
+dotnet publish $project -c $Configuration -r $Rid -o $output --nologo @versionArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
 $exe = Join-Path $output "TextFix.exe"

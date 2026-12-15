@@ -41,12 +41,16 @@ cask "textfix" do
 
   uninstall quit: "com.turtlecute33.textfix"
 
-  # The script deletes the API keys (one item per provider) from the login Keychain.
+  # The script deletes the API keys (one item per provider) from the login Keychain. Exit status 44
+  # means that no item is left. Any other error means that the Keychain refused: tell the user.
   zap script: {
         executable:   "/bin/sh",
         args:         [
           "-c",
-          "while /usr/bin/security delete-generic-password -s com.turtlecute33.textfix >/dev/null 2>&1; do :; done",
+          "s=0; while [ $s -eq 0 ]; do " \
+          "/usr/bin/security delete-generic-password -s com.turtlecute33.textfix >/dev/null 2>&1; s=$?; done; " \
+          "[ $s -eq 44 ] || echo 'TextFix: the login Keychain did not delete the API keys. " \
+          "Delete the items com.turtlecute33.textfix in Keychain Access.' >&2",
         ],
         must_succeed: false,
       },

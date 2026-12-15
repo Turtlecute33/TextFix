@@ -21,6 +21,13 @@ dir=$HOME/.config/textfix
 kc=$dir/macos-signing.keychain-db
 [[ -e $kc ]] && { print -u2 "Already exists: $kc"; exit 1 }
 command -v gh >/dev/null || { print -u2 "gh is needed to store the CI secrets"; exit 1 }
+# The check above finds only a backup on this Mac. Also stop when the repository has the secrets: a
+# new identity would replace them. If gh cannot read them, the script also stops here, before a change.
+secrets=$(gh secret list -R $repo --json name -q '.[].name')
+if print -r -- "$secrets" | grep -qxE 'MACOS_SIGN_P12(_PASSWORD)?'; then
+  print -u2 "$repo already has the signing secrets. To replace the identity, delete them first."
+  exit 1
+fi
 mkdir -p -m 700 $dir
 tmp=$(mktemp -d)
 trap 'rm -rf $tmp' EXIT
@@ -34,6 +41,8 @@ pw=$(/usr/bin/openssl rand -base64 30)
 # process. A pipe, not <<<: zsh writes a here-string to a temporary file.
 print -r -- "$pw" | /usr/bin/openssl pkcs12 -export -name TextFix -inkey $tmp/key.pem -in $tmp/cert.pem \
   -out $tmp/identity.p12 -passout stdin
+# The PKCS#12 file has the key, encrypted. Do not keep the plaintext copy until the script ends.
+rm -f $tmp/key.pem
 
 # create-keychain adds the new keychain to the search list. Codesign gets it by path, so the
 # search list goes back to what it was.

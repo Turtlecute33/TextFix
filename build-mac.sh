@@ -28,13 +28,15 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --zip) zip=true; shift ;;
         --run) run=true; shift ;;
-        --version) version="$2"; shift 2 ;;
-        --arch) archs=("$2"); shift 2 ;;
+        --version) version="${2:?--version requires a value}"; shift 2 ;;
+        --arch) archs=("${2:?--arch requires a value}"); shift 2 ;;
         --debug) configuration="debug"; shift ;;
         -h|--help) sed -n '3,16p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+# The version goes into a sed program below, so accept only the form that build-linux.sh accepts.
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || { echo "invalid version: $version" >&2; exit 2; }
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "build-mac.sh only runs on macOS. Use build.ps1 for the Windows agent." >&2

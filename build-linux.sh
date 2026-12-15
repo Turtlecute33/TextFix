@@ -43,6 +43,8 @@ if $tests; then
     cd "$build"
 fi
 output="$root/dist/$variant-$arch"
+# Start empty: the zip takes the whole folder, so an old file would go into the release.
+rm -rf "$output"
 mkdir -p "$output"
 install -m755 "$build/textfix" "$output/textfix"
 strip "$output/textfix"
@@ -57,7 +59,7 @@ if $archive; then
     archive_path="$root/TextFix-$variant-$arch.zip"
     # zip updates old archives, so always create a fresh one with exactly this build's files.
     archive_directory="$(mktemp -d "$root/.textfix-archive.XXXXXX")"
-    trap 'rmdir "$archive_directory" 2>/dev/null || true' EXIT
+    trap 'rm -rf -- "$archive_directory"' EXIT
     temporary_archive="$archive_directory/release.zip"
     (cd "$output" && zip -qr "$temporary_archive" .)
     mv -f "$temporary_archive" "$archive_path"

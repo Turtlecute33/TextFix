@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: 'Tag or commit to build. Empty builds the commit that triggered the run.'
+        description: 'Release tag to build, such as v1.2.0. Empty builds the commit that triggered the run.'
         type: string
         default: ''
     # The macOS release identity (see make-signing-identity.zsh). Only release.yml passes it, so a
@@ -44,17 +44,21 @@ jobs:
     steps:
       # Pinned to a commit, not a tag that can be moved. persist-credentials off: nothing after
       # this step needs the token, so it is not left in .git/config for the build to find.
+      # The full tag ref: with a bare name, checkout uses a branch of the same name first.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref && format('refs/tags/{0}', inputs.ref) || '' }}
           persist-credentials: false
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: '10.0.x'
 
+      # A release stamps its tag version, as on Linux and macOS. Other builds keep the csproj version.
       - name: Publish Native AOT agent
-        run: .\build.ps1 -Rid ${{ matrix.rid }} -Zip
+        env:
+          REF: ${{ inputs.ref }}
+        run: .\build.ps1 -Rid ${{ matrix.rid }} -Zip -Version ($env:REF -replace '^v', '')
         shell: pwsh
 
       - name: Report size
@@ -94,7 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref && format('refs/tags/{0}', inputs.ref) || '' }}
           persist-credentials: false
       - name: Install Qt and desktop tools
         run: |
@@ -110,11 +114,9 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           QT_QUICK_BACKEND: software
         run: |
+          # A release tag must be a version: the build stops on any other tag. Other builds are 0.0.0.
           version="${REF#v}"
-          case "$version" in
-            [0-9]*) ;;
-            *) version="0.0.0" ;;
-          esac
+          if [ -z "$REF" ]; then version="0.0.0"; fi
           ./build-linux.sh --test --zip --version "$version"
           ./build-linux.sh --omarchy --zip --version "$version"
           ./dist/linux-${{ matrix.arch }}/textfix --version
@@ -145,18 +147,16 @@ jobs:
         run: pacman -Syu --noconfirm --needed git nodejs qt6-base qt6-declarative qt6-svg qt6-wayland wayland pkgconf wl-clipboard hyprland libsecret zip
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref && format('refs/tags/{0}', inputs.ref) || '' }}
           persist-credentials: false
       - name: Build the native Omarchy package
         shell: bash
         env:
           REF: ${{ inputs.ref }}
         run: |
+          # A release tag must be a version: the build stops on any other tag. Other builds are 0.0.0.
           version="${REF#v}"
-          case "$version" in
-            [0-9]*) ;;
-            *) version="0.0.0" ;;
-          esac
+          if [ -z "$REF" ]; then version="0.0.0"; fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
           # makepkg refuses root. Build as an unprivileged user inside the container.
           useradd --create-home builder
@@ -187,7 +187,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref && format('refs/tags/{0}', inputs.ref) || '' }}
           persist-credentials: false
 
       - name: Show toolchain
@@ -230,11 +230,9 @@ jobs:
         env:
           REF: ${{ inputs.ref }}
         run: |
+          # A release tag must be a version: the build stops on any other tag. Other builds are 0.0.0.
           version="${REF#v}"
-          case "$version" in
-            [0-9]*) ;;
-            *) version="0.0.0" ;;
-          esac
+          if [ -z "$REF" ]; then version="0.0.0"; fi
           ./build-mac.sh --zip --version "$version"
 
       - name: Report size
