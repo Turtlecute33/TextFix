@@ -210,6 +210,7 @@ internal static class WM
     public const uint GETFONT = 0x0031;
     public const uint SETICON = 0x0080;
     public const uint KEYDOWN = 0x0100;
+    public const uint KEYUP = 0x0101;
     public const uint COMMAND = 0x0111;
     public const uint TIMER = 0x0113;
     public const uint CTLCOLORSTATIC = 0x0138;

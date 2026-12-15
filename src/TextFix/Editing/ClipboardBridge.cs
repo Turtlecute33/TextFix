@@ -19,6 +19,22 @@ internal sealed class ClipboardSnapshot
     internal bool Sensitive { get; set; }
 
     internal bool IsEmpty => Blobs.Count == 0;
+
+    /// <summary>The text of the snapshot, or null when it has none.</summary>
+    internal string? Text
+    {
+        get
+        {
+            foreach ((uint format, byte[] data) in Blobs)
+            {
+                if (format != Win32.CF_UNICODETEXT) continue;
+                ReadOnlySpan<char> text = MemoryMarshal.Cast<byte, char>(data);
+                int end = text.IndexOf('\0');
+                return new string(end < 0 ? text : text[..end]);
+            }
+            return null;
+        }
+    }
 }
 
 /// <summary>
@@ -131,13 +147,18 @@ internal static unsafe class ClipboardBridge
     internal static bool SetText(string text, nint owner, bool transient)
     {
         EnsureFormats();
-        if (!TryOpen(owner)) return false;
+        // Allocated before the clipboard is emptied: a failure here must not cost the user
+        // what the clipboard holds.
+        nint handle = AllocText(text);
+        if (handle == 0) return false;
+        if (!TryOpen(owner))
+        {
+            Win32.GlobalFree(handle);
+            return false;
+        }
         try
         {
-            if (!Win32.EmptyClipboard()) return false;
-            nint handle = AllocText(text);
-            if (handle == 0) return false;
-            if (Win32.SetClipboardData(Win32.CF_UNICODETEXT, handle) == 0)
+            if (!Win32.EmptyClipboard() || Win32.SetClipboardData(Win32.CF_UNICODETEXT, handle) == 0)
             {
                 // Ownership only transfers on success, so on failure the block is still ours.
                 Win32.GlobalFree(handle);
@@ -154,7 +175,8 @@ internal static unsafe class ClipboardBridge
 
     private static void MarkTransient()
     {
-        foreach (uint format in stackalloc uint[] { _formatExcludeMonitors, _formatNoHistory, _formatNoCloud })
+        // The older "Clipboard Viewer Ignore" too: some clipboard tools read only that one.
+        foreach (uint format in stackalloc uint[] { _formatExcludeMonitors, _formatNoHistory, _formatNoCloud, _formatViewerIgnore })
         {
             if (format == 0) continue;
             nint block = Win32.GlobalAlloc(Win32.GMEM_MOVEABLE, sizeof(uint));
@@ -174,7 +196,9 @@ internal static unsafe class ClipboardBridge
     private static nint AllocText(string text)
     {
         nuint bytes = (nuint)((text.Length + 1) * sizeof(char));
-        nint handle = Win32.GlobalAlloc(Win32.GMEM_MOVEABLE, bytes);
+        // Zeroed: the block can be larger than the text, and each reader of the clipboard gets
+        // all of it.
+        nint handle = Win32.GlobalAlloc(Win32.GMEM_MOVEABLE | Win32.GMEM_ZEROINIT, bytes);
         if (handle == 0) return 0;
         nint pointer = Win32.GlobalLock(handle);
         if (pointer == 0)
@@ -224,17 +248,16 @@ internal static unsafe class ClipboardBridge
                 if (format == 0) continue;
                 if (!Win32.IsClipboardFormatAvailable(format)) continue;
                 // Recorded before the data is read, so a flag that cannot be copied still counts.
-                if (format == _formatExcludeMonitors || format == _formatNoHistory
-                    || format == _formatNoCloud || format == _formatViewerIgnore)
-                {
-                    snapshot.Sensitive = true;
-                }
+                // The restore sets the flags again, so a flag with no data is not a loss.
+                bool flag = format == _formatExcludeMonitors || format == _formatNoHistory
+                    || format == _formatNoCloud || format == _formatViewerIgnore;
+                if (flag) snapshot.Sensitive = true;
 
                 nint handle = Win32.GetClipboardData(format);
                 // A delayed format that its owner could not render. It is lost, so say so.
                 if (handle == 0)
                 {
-                    snapshot.Complete = false;
+                    if (!flag) snapshot.Complete = false;
                     continue;
                 }
                 nuint size = Win32.GlobalSize(handle);
@@ -242,7 +265,7 @@ internal static unsafe class ClipboardBridge
                 // would be meaningless, so record that the restore will be partial.
                 if (size == 0)
                 {
-                    snapshot.Complete = false;
+                    if (!flag) snapshot.Complete = false;
                     continue;
                 }
                 if (size > (nuint)budget)
@@ -345,17 +368,14 @@ internal static unsafe class ClipboardBridge
     /// that "did the copy happen" becomes "is the marker still there", which is decidable.
     /// </summary>
     /// <summary>
-    /// True when a copy replaced the probe marker with content that has no text, such as a
-    /// picture or a list of files. None of these calls opens the clipboard.
+    /// True when a copy replaced the probe marker with content that has no text: a picture, a
+    /// list of files, or a format that TextFix does not read. A clipboard that the host only
+    /// emptied has no format, and is not a copy. None of these calls opens the clipboard.
     /// </summary>
     internal static bool HoldsCopyWithoutText(uint baseline) =>
         Win32.GetClipboardSequenceNumber() != baseline
         && !Win32.IsClipboardFormatAvailable(Win32.CF_UNICODETEXT)
-        && (Win32.IsClipboardFormatAvailable(Win32.CF_DIB)
-            || Win32.IsClipboardFormatAvailable(Win32.CF_BITMAP)
-            || Win32.IsClipboardFormatAvailable(Win32.CF_ENHMETAFILE)
-            || Win32.IsClipboardFormatAvailable(Win32.CF_METAFILEPICT)
-            || Win32.IsClipboardFormatAvailable(Win32.CF_HDROP));
+        && Win32.CountClipboardFormats() > 0;
 
     internal static string NewProbeMarker() => "TextFixprobe" + Guid.NewGuid().ToString("N");
 

@@ -7,7 +7,7 @@ namespace TextFix.Core;
 /// A global hotkey, stored in config.json as text ("Ctrl+Alt+J", "F13") so it stays hand-editable,
 /// and converted here to the shapes RegisterHotKey and the msctls_hotkey32 control expect.
 /// </summary>
-internal readonly record struct HotkeyBinding(uint Modifiers, uint VirtualKey)
+internal readonly unsafe record struct HotkeyBinding(uint Modifiers, uint VirtualKey)
 {
     // msctls_hotkey32 reports its own modifier bits, which are not the RegisterHotKey ones.
     private const int HotkeyfShift = 0x01;
@@ -83,8 +83,51 @@ internal readonly record struct HotkeyBinding(uint Modifiers, uint VirtualKey)
             {
                 return "it is a standard editing shortcut";
             }
+            if (Modifiers == Win32.MOD_ALT && VirtualKey == 0x73)
+            {
+                return "Alt+F4 closes the active window";
+            }
+            if (TypesWithAltGr())
+            {
+                return "it is also AltGr+" + KeyNames.GetName(VirtualKey) + ", which types a character on a keyboard layout of this PC";
+            }
             return null;
         }
+    }
+
+    /// <summary>
+    /// True for a Ctrl+Alt hotkey whose key types a character with AltGr on an installed keyboard
+    /// layout. Windows sends AltGr as Ctrl+Alt, so the hotkey would take that character away in
+    /// each application (the euro sign on AltGr+E, for example) and start a fix each time.
+    /// </summary>
+    private bool TypesWithAltGr()
+    {
+        const uint both = Win32.MOD_CONTROL | Win32.MOD_ALT;
+        if ((Modifiers & both) != both || (Modifiers & Win32.MOD_WIN) != 0) return false;
+        try
+        {
+            nint* layouts = stackalloc nint[16];
+            int count = Math.Min(Win32.GetKeyboardLayoutList(16, layouts), 16);
+            byte* keys = stackalloc byte[256];
+            new Span<byte>(keys, 256).Clear();
+            keys[0x11] = 0x80;  // VK_CONTROL
+            keys[0x12] = 0x80;  // VK_MENU
+            if ((Modifiers & Win32.MOD_SHIFT) != 0) keys[0x10] = 0x80;
+            char* typed = stackalloc char[8];
+            for (int i = 0; i < count; i++)
+            {
+                uint scan = Win32.MapVirtualKeyEx(VirtualKey, 0, layouts[i]);
+                // Flag 4: the call does not change the keyboard state of this thread.
+                int length = Win32.ToUnicodeEx(VirtualKey, scan, keys, typed, 8, 4, layouts[i]);
+                // Negative is a dead key, which also types. A control character is no character.
+                if (length < 0 || (length > 0 && typed[0] >= ' ')) return true;
+            }
+        }
+        catch (Exception)
+        {
+            // A check that cannot run must not stop the hotkey.
+        }
+        return false;
     }
 
     /// <summary>

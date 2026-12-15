@@ -139,16 +139,12 @@ internal sealed unsafe class SettingsWindow
             return false;
         }
 
-        _dpi = NativeUi.DpiFor(_hwnd);
-        ResizeToDesign();
+        uint first = NativeUi.DpiFor(_hwnd);
+        ResizeToDesign(first);
         // The DPI read at -32000 is that of whichever monitor is nearest to nowhere. Once the
         // window sits on the monitor under the pointer, its scale is the one to lay out for.
         uint placed = NativeUi.DpiFor(_hwnd);
-        if (placed != _dpi)
-        {
-            _dpi = placed;
-            ResizeToDesign();
-        }
+        if (placed != first) ResizeToDesign(placed);
         _font = NativeUi.CreateUiFont(_dpi);
         _boldFont = NativeUi.CreateUiFont(_dpi, bold: true);
         _icon = NativeUi.LoadAppIcon(32);
@@ -159,6 +155,12 @@ internal sealed unsafe class SettingsWindow
 
         Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
         Win32.SetForegroundWindow(_hwnd);
+        // With no key saved, the key is what the user came to enter. Without the focus there,
+        // a paste right after the window opens goes nowhere.
+        if (!SecretStore.HasApiKey(_provider) && Control(IdApiKey) is not 0 and nint keyField)
+        {
+            Win32.SetFocus(keyField);
+        }
         return true;
     }
 
@@ -167,31 +169,49 @@ internal sealed unsafe class SettingsWindow
     /// <summary>
     /// Sizes the window so its client area is exactly the scaled design size, and centres it on
     /// the pointer - which is where the user just clicked the tray icon.
+    ///
+    /// The window has a fixed layout and no scroll bar. On a screen that is too small for the
+    /// scaled design (a 1080p laptop at 150 % is one), the Save and Cancel buttons would be
+    /// below the edge of the screen. The layout then uses a smaller scale that fits.
     /// </summary>
-    private void ResizeToDesign()
+    private void ResizeToDesign(uint monitorDpi)
     {
-        var frame = new RECT { Left = 0, Top = 0, Right = Scale(DesignWidth), Bottom = Scale(DesignHeight) };
-        if (!Win32.AdjustWindowRectExForDpi(ref frame, WindowStyle, false, 0, _dpi))
+        _dpi = monitorDpi;
+        int width, height, x, y;
+        for (int pass = 0; ; pass++)
         {
-            // Older builds without the per-dpi variant: fall back to the scaled client size plus
-            // a generous frame allowance rather than leaving the buttons off the bottom edge.
-            frame = new RECT
+            var frame = new RECT { Left = 0, Top = 0, Right = Scale(DesignWidth), Bottom = Scale(DesignHeight) };
+            if (!Win32.AdjustWindowRectExForDpi(ref frame, WindowStyle, false, 0, monitorDpi))
             {
-                Left = 0,
-                Top = 0,
-                Right = Scale(DesignWidth) + Scale(16),
-                Bottom = Scale(DesignHeight) + Scale(40),
-            };
-        }
-        int width = frame.Width;
-        int height = frame.Height;
+                // Older builds without the per-dpi variant: fall back to the scaled client size plus
+                // a generous frame allowance rather than leaving the buttons off the bottom edge.
+                frame = new RECT
+                {
+                    Left = 0,
+                    Top = 0,
+                    Right = Scale(DesignWidth) + NativeUi.Scale(16, monitorDpi),
+                    Bottom = Scale(DesignHeight) + NativeUi.Scale(40, monitorDpi),
+                };
+            }
+            width = frame.Width;
+            height = frame.Height;
 
-        int x = 200;
-        int y = 200;
-        if (Win32.GetCursorPos(out POINT cursor))
-        {
-            x = cursor.X - width / 2;
-            y = cursor.Y - height / 2;
+            x = 200;
+            y = 200;
+            if (Win32.GetCursorPos(out POINT cursor))
+            {
+                x = cursor.X - width / 2;
+                y = cursor.Y - height / 2;
+            }
+            if (pass == 3 || _dpi <= 72
+                || !NativeUi.TryGetWorkArea(x + width / 2, y + height / 2, out RECT work)
+                || (width <= work.Width && height <= work.Height))
+            {
+                break;
+            }
+            // The frame does not get smaller with the layout, so go a little below the ratio.
+            double fit = Math.Min((double)work.Width / width, (double)work.Height / height);
+            _dpi = Math.Max(72, (uint)(_dpi * fit) - 2);
         }
         NativeUi.ClampToWorkArea(ref x, ref y, width, height);
         Win32.SetWindowPos(_hwnd, 0, x, y, width, height, Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
@@ -525,7 +545,9 @@ internal sealed unsafe class SettingsWindow
                 Complain("Give " + action.Name + " a hotkey, or turn it off.");
                 return false;
             }
-            if (!binding.IsEmpty && (binding.Modifiers & ~Win32.MOD_SHIFT) == 0 && !HotkeyBinding.IsSafeUnmodifiedKey(binding.VirtualKey))
+            // Only a hotkey that Windows gets is checked. The hotkey of an action that is
+            // turned off is not registered, so it must not stop the save.
+            if (action.Enabled && (binding.Modifiers & ~Win32.MOD_SHIFT) == 0 && !HotkeyBinding.IsSafeUnmodifiedKey(binding.VirtualKey))
             {
                 // Shift alone counts as no modifier: claiming Shift+A globally breaks typing a
                 // capital A everywhere on the machine.
@@ -534,11 +556,17 @@ internal sealed unsafe class SettingsWindow
                     " Add Ctrl or Alt, or use one of F13-F24.");
                 return false;
             }
-            if (binding.Modifiers == Win32.MOD_CONTROL && HotkeyBinding.IsEditingShortcut(binding.VirtualKey))
+            if (action.Enabled && binding.Modifiers == Win32.MOD_CONTROL && HotkeyBinding.IsEditingShortcut(binding.VirtualKey))
             {
                 // TextFix presses Ctrl+A, Ctrl+C and Ctrl+V itself, and a hotkey on one of them
                 // would set itself off again from its own keystrokes.
                 Complain(binding.Format() + " is a standard editing shortcut. Pick another combination.");
+                return false;
+            }
+            // The other rules that the agent applies when it registers the hotkey, AltGr for one.
+            if (action.Enabled && binding.Refusal is string refusal)
+            {
+                Complain(binding.Format() + " cannot be the hotkey: " + refusal + ". Pick another combination.");
                 return false;
             }
             action.Hotkey = binding.Format();
@@ -557,44 +585,49 @@ internal sealed unsafe class SettingsWindow
         // so it never passes through config.json. A key typed for the other provider is stored too.
         var editedKeys = new Dictionary<AiProvider, string>(_typedKeys);
         if (_apiKeyDirty) editedKeys[_provider] = GetText(IdApiKey);
+        // All keys are checked before one is stored, so a Save that stops at a bad key changes
+        // no stored key. Cancel cannot undo a key that was stored.
+        var keyChanges = new List<(AiProvider Provider, string Key)>();
         foreach ((AiProvider keyProvider, string field) in editedKeys)
         {
-            string name = keyProvider.DisplayName();
             // Typing or pasting into the field while it shows the saved-key placeholder appends to
             // the bullets. No key contains one, so they are dropped instead of being saved as the
             // start of a key that then fails every request.
             string typed = field.Replace(KeyPlaceholder[0].ToString(), string.Empty, StringComparison.Ordinal).Trim();
-            if (typed.Length == 0 && field.Contains(KeyPlaceholder[0]))
-            {
-                // Untouched.
-            }
-            else if (typed.Length == 0)
-            {
-                // An emptied field removes the key.
-                if (!SecretStore.SetApiKey(keyProvider, string.Empty))
-                {
-                    Complain("Could not remove the stored " + name + " API key. The log has the details.");
-                    return false;
-                }
-            }
-            else if (!LooksLikeApiKey(typed))
+            if (typed.Length == 0 && field.Contains(KeyPlaceholder[0])) continue; // Untouched.
+            if (typed.Length > 0 && !LooksLikeApiKey(typed))
             {
                 // A field holding a working key, focused, is one stray keystroke away from being
                 // saved as that keystroke. Nothing that short is a key, so say so rather than
                 // silently replacing a key that worked with one that cannot.
                 Complain(
-                    "The " + name + " key does not look like an API key. Paste the whole key, or clear"
-                    + " the field to remove the one you have.");
+                    "The " + keyProvider.DisplayName() + " key does not look like an API key. Paste the"
+                    + " whole key, or clear the field to remove the one you have.");
                 return false;
             }
-            else if (!SecretStore.SetApiKey(keyProvider, typed))
+            keyChanges.Add((keyProvider, typed));
+        }
+
+        // A write that failed stops the Save only when the Run key is not as the box says.
+        bool autostart = GetCheck(IdAutostart);
+        if (!Autostart.SetEnabled(autostart) && autostart != Autostart.IsEnabled())
+        {
+            Complain("Windows did not let TextFix change the setting to start at sign-in. The log has the details.");
+            return false;
+        }
+        result.StartWithWindows = autostart;
+
+        foreach ((AiProvider keyProvider, string typed) in keyChanges)
+        {
+            // An emptied field removes the key.
+            if (!SecretStore.SetApiKey(keyProvider, typed))
             {
-                Complain("Could not save the " + name + " API key. The log has the details.");
+                Complain(typed.Length == 0
+                    ? "Could not remove the stored " + keyProvider.DisplayName() + " API key. The log has the details."
+                    : "Could not save the " + keyProvider.DisplayName() + " API key. The log has the details.");
                 return false;
             }
         }
-        Autostart.SetEnabled(GetCheck(IdAutostart));
-        result.StartWithWindows = GetCheck(IdAutostart);
         return true;
     }
 

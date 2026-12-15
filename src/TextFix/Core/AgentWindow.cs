@@ -49,7 +49,7 @@ internal sealed unsafe class AgentWindow
         if (!CreateHiddenWindow()) return 1;
 
         _tray = new TrayIcon(_hwnd, IdleTooltip);
-        _fix = new FixService(_hwnd, _tray, () => _config);
+        _fix = new FixService(_hwnd, _tray, () => _config, () => RestingTooltip);
         // Explorer can restart; without this the icon disappears for the rest of the session.
         _taskbarCreatedMessage = Win32.RegisterWindowMessage("TaskbarCreated");
 
@@ -84,6 +84,10 @@ internal sealed unsafe class AgentWindow
 
         int result = MessageLoop();
 
+        // A WM_QUIT that did not come from the window (WM_DESTROY settles these) must not lose
+        // the clipboard of the user. After the usual quit there is nothing left to do here.
+        _fix?.Cancel();
+        _fix?.FlushPendingRestore();
         ProgressPill.Shutdown();
         UnregisterHotkeys();
         _fix?.Dispose();
@@ -203,6 +207,11 @@ internal sealed unsafe class AgentWindow
                     _fix?.OnRestoreTimer();
                     return 0;
                 }
+                if (wParam == FixService.LateCopyTimerId)
+                {
+                    _fix?.SettleLateCopy();
+                    return 0;
+                }
                 return null;
 
             case WM.SHOW_SETTINGS:
@@ -278,6 +287,8 @@ internal sealed unsafe class AgentWindow
                 menu,
                 Win32.TPM_RIGHTBUTTON | Win32.TPM_RETURNCMD | Win32.TPM_NONOTIFY,
                 cursor.X, cursor.Y, 0, _hwnd, 0);
+            // The documented step after a tray menu: without it, the next menu can fail to close.
+            Win32.PostMessage(_hwnd, 0 /* WM_NULL */, 0, 0);
             if (command != 0) OnMenuCommand((uint)command);
         }
         finally
@@ -299,7 +310,7 @@ internal sealed unsafe class AgentWindow
                 // can record them. It registers them again when it closes.
                 if (_paused) UnregisterHotkeys();
                 else if (_settings == null) RegisterHotkeys();
-                _tray?.SetTooltip(_paused ? "TextFix - hotkeys paused" : IdleTooltip);
+                ShowRestingTooltip();
                 return;
             case MenuOpenLog:
                 OpenPath(File.Exists(Log.FilePath) ? Log.FilePath : Log.Directory);
@@ -324,7 +335,9 @@ internal sealed unsafe class AgentWindow
                 HotkeyBinding.TryParse(action.Hotkey, out HotkeyBinding binding);
                 string hint = binding.IsEmpty
                     ? "Assign a hotkey for " + action.Name + " in settings."
-                    : "Press " + binding.Format() + " while your text box has focus.";
+                    : _paused
+                        ? "The hotkeys are paused. Turn off Pause hotkeys in this menu first."
+                        : "Press " + binding.Format() + " while your text box has focus.";
                 _tray?.ShowBalloon(action.Name, hint, isError: false);
             }
         }
@@ -388,7 +401,15 @@ internal sealed unsafe class AgentWindow
         Editing.Keystrokes.KeyEventDelayMs = _config.KeyEventDelayMs;
         UnregisterHotkeys();
         if (!_paused) RegisterHotkeys();
-        _tray?.SetTooltip(_paused ? "TextFix - hotkeys paused" : IdleTooltip);
+        ShowRestingTooltip();
+    }
+
+    private string RestingTooltip => _paused ? "TextFix - hotkeys paused" : IdleTooltip;
+
+    /// <summary>A fix that runs keeps its own tooltip. It puts this one back when it ends.</summary>
+    private void ShowRestingTooltip()
+    {
+        if (_fix is not { IsWorking: true }) _tray?.SetTooltip(RestingTooltip);
     }
 
     private void RegisterHotkeys()

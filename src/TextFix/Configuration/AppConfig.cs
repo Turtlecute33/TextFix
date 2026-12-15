@@ -143,7 +143,11 @@ internal sealed class FixActionConfig
     /// </summary>
     public string Hotkey { get; set; } = "";
 
-    public string Prompt { get; set; } = Defaults.FixPrompt;
+    /// <summary>
+    /// Empty when config.json has no prompt for the action. Normalize then gives it the prompt of
+    /// its position, so a second action without one gets the Rewrite prompt, not the Fix prompt.
+    /// </summary>
+    public string Prompt { get; set; } = "";
 
     /// <summary>Empty means "use the model configured at the top level".</summary>
     public string Model { get; set; } = "";
@@ -309,12 +313,14 @@ internal sealed class AppConfig
                 File.Copy(FilePath, FilePath + ".bad", overwrite: true);
                 Log.Info("Kept the unreadable config.json as config.json.bad");
             }
-            LoadFailed = false;
             string json = JsonSerializer.Serialize(this, ConfigJson.Default.AppConfig);
             // Write-then-replace so a crash mid-write cannot leave a truncated config behind.
             string temp = FilePath + ".tmp";
             File.WriteAllText(temp, json);
             File.Move(temp, FilePath, overwrite: true);
+            // Only now: until the write is done, the file on disk is still the unreadable one, and
+            // the next save must keep it.
+            LoadFailed = false;
             return true;
         }
         catch (Exception e)
@@ -330,7 +336,9 @@ internal sealed class AppConfig
         // A hand-written "null" deserialises into these non-nullable strings as a real null.
         CustomModel ??= string.Empty;
         if (string.IsNullOrWhiteSpace(Provider)) Provider = Defaults.Provider;
-        if (string.IsNullOrWhiteSpace(Model)) Model = Defaults.Model;
+        // Trimmed so the settings window finds the slug in its list. If not, Save writes the
+        // first entry of the list over it.
+        Model = string.IsNullOrWhiteSpace(Model) ? Defaults.Model : Model.Trim();
         if (string.IsNullOrWhiteSpace(Indicator)) Indicator = "animation";
         Indicator = Indicator.Trim().ToLowerInvariant();
         // "caret" is the name from before 1.6, when the indicator was below the caret.
@@ -341,7 +349,13 @@ internal sealed class AppConfig
         SelectionProbeMs = Math.Clamp(SelectionProbeMs, 50, 3_000);
         CopyTimeoutMs = Math.Clamp(CopyTimeoutMs, 100, 5_000);
         KeyEventDelayMs = Math.Clamp(KeyEventDelayMs, 0, 100);
-        Actions ??= [];
+        if (Actions == null)
+        {
+            // As on macOS: keep the built-in actions. The padding below makes switched-off actions
+            // with no hotkey, and then no hotkey works and nothing says why.
+            Log.Warn("config.json has \"actions\": null; using the built-in actions");
+            Actions = new AppConfig().Actions;
+        }
         Actions.RemoveAll(action => action == null);
         while (Actions.Count < 2)
         {

@@ -77,17 +77,23 @@ internal static unsafe class NativeUi
     /// </summary>
     internal static void ClampToWorkArea(ref int x, ref int y, int width, int height)
     {
-        nint monitor = Win32.MonitorFromPoint(
-            new POINT { X = x + width / 2, Y = y + height / 2 }, Win32.MONITOR_DEFAULTTONEAREST);
-        var info = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
-        if (monitor == 0 || !Win32.GetMonitorInfo(monitor, ref info))
+        if (!TryGetWorkArea(x + width / 2, y + height / 2, out RECT work))
         {
             ClampToScreen(ref x, ref y, width, height);
             return;
         }
-        RECT work = info.rcWork;
         x = Math.Clamp(x, work.Left, Math.Max(work.Left, work.Right - width));
         y = Math.Clamp(y, work.Top, Math.Max(work.Top, work.Bottom - height));
+    }
+
+    /// <summary>The work area of the monitor nearest to a point: the screen without the taskbar.</summary>
+    internal static bool TryGetWorkArea(int x, int y, out RECT work)
+    {
+        nint monitor = Win32.MonitorFromPoint(new POINT { X = x, Y = y }, Win32.MONITOR_DEFAULTTONEAREST);
+        var info = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+        bool found = monitor != 0 && Win32.GetMonitorInfo(monitor, ref info);
+        work = found ? info.rcWork : default;
+        return found;
     }
 
     /// <summary>Keeps a rectangle inside the virtual desktop, so an indicator never lands offscreen.</summary>

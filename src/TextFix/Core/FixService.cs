@@ -30,6 +30,7 @@ internal sealed class FixService
     }
 
     internal const nuint RestoreTimerId = 21;
+    internal const nuint LateCopyTimerId = 22;
 
     /// <summary>Shown while the capture is running, before the request has gone out.</summary>
     private const string ReadingTooltip = "TextFix - reading text...";
@@ -43,8 +44,12 @@ internal sealed class FixService
     private readonly nint _hwnd;
     private readonly TrayIcon _tray;
     private readonly Func<AppConfig> _config;
+    private readonly Func<string> _idleTooltip;
 
     private State _state = State.Idle;
+
+    /// <summary>True while a fix runs. The tray tooltip is then the one of the fix.</summary>
+    internal bool IsWorking => _indicatorShown;
     private long _token;
     private CancellationTokenSource? _cts;
 
@@ -64,6 +69,12 @@ internal sealed class FixService
     private uint _pendingPasteSequence;
     private string? _pendingPasteText;
 
+    /// <summary>
+    /// The text of the capture. A host that answers a copy late puts it on the clipboard after
+    /// the paste. That is not a copy by the user, so the restore still runs.
+    /// </summary>
+    private string? _pendingCaptureText;
+
     /// <summary>A restore that found the clipboard held by another process is tried again.</summary>
     private const int MaxRestoreAttempts = 5;
     private const uint RestoreRetryMs = 200;
@@ -72,6 +83,16 @@ internal sealed class FixService
     /// <summary>True when this completion already showed a notice, so the ZDR notice waits.</summary>
     private bool _said;
 
+    /// <summary>
+    /// The snapshot of a capture that failed after it sent a copy, and the sequence number
+    /// after the cleanup put the clipboard back.
+    /// </summary>
+    private ClipboardSnapshot? _lateCopy;
+    private uint _lateCopySequence;
+
+    /// <summary>The model of a ZDR notice that had to wait. A later fix shows it.</summary>
+    private string? _owedZdrNotice;
+
     /// <summary>True while an indicator is on screen, so every exit path can take it down again.</summary>
     private bool _indicatorShown;
 
@@ -79,11 +100,12 @@ internal sealed class FixService
     private long? _pastedAt;
     private const long PasteSettleMs = 300;
 
-    internal FixService(nint hwnd, TrayIcon tray, Func<AppConfig> config)
+    internal FixService(nint hwnd, TrayIcon tray, Func<AppConfig> config, Func<string> idleTooltip)
     {
         _hwnd = hwnd;
         _tray = tray;
         _config = config;
+        _idleTooltip = idleTooltip;
     }
 
     internal void Start(int actionIndex)
@@ -162,7 +184,6 @@ internal sealed class FixService
         var options = new CaptureOptions(
             AllowSelectAll: action.WholeTextWhenNoSelection,
             SkipPasswordFields: config.SkipPasswordFields,
-            TakeSnapshot: config.RestoreClipboard,
             SelectionProbeMs: config.SelectionProbeMs,
             CopyTimeoutMs: config.CopyTimeoutMs,
             // One character past the limit is all we ever need to read: the check below rejects
@@ -173,7 +194,9 @@ internal sealed class FixService
         if (!TextTarget.TryCapture(_hwnd, options, out TextCapture? capture, out string captureError) || capture == null)
         {
             // TryCapture has already put the clipboard back; it is the only code that knows how
-            // far the probe got.
+            // far the probe got. If the clipboard was busy then, the timer tries again.
+            RestoreOrRetry(TextTarget.FailedRestore);
+            WatchForLateCopy(TextTarget.LateCopy, config.CopyTimeoutMs);
             HideIndicator();
             Notify("Nothing fixed", captureError, isError: true);
             return;
@@ -182,7 +205,9 @@ internal sealed class FixService
         if (capture.Text.Length > config.MaxInputLength)
         {
             HideIndicator();
-            RestoreAfterCapture(capture);
+            // No request ran, so there was no time for a copy by the user. The check for one
+            // would fail here: it compares with a text that was read only up to the limit.
+            RestoreAfterCapture(capture, checkUserCopy: false);
             Notify("Too much text", "That is more than " + config.MaxInputLength + " characters.", isError: true);
             return;
         }
@@ -279,7 +304,7 @@ internal sealed class FixService
     {
         if (token != _token || _state != State.Working) return; // stale or cancelled
 
-        string? fallbackModel = _zdrFallbackModel;
+        string? fallbackModel = _zdrFallbackModel ?? _owedZdrNotice;
         _said = false;
         CompleteRequest();
 
@@ -288,8 +313,14 @@ internal sealed class FixService
         // nothing else to say. If not, it stays for the next fix.
         // Not while notices are off: the notice is shown one time for each model, and a notice
         // that nobody saw must still come when the user turns them on.
-        if (fallbackModel != null && !_said && _config().NotifyOnError
-            && AiClient.ShouldWarnAboutZdrFallback(fallbackModel))
+        if (fallbackModel == null) return;
+        if (_said || !_config().NotifyOnError)
+        {
+            _owedZdrNotice = fallbackModel;
+            return;
+        }
+        _owedZdrNotice = null;
+        if (AiClient.ShouldWarnAboutZdrFallback(fallbackModel))
         {
             Notify(
                 "Zero data retention unavailable",
@@ -341,7 +372,7 @@ internal sealed class FixService
         // nothing at all, running the paragraphs together. A capture that itself came back with
         // bare LFs is from a host that uses them, and gets them back.
         bool lfOnly = capture.Text.Contains('\n') && !capture.Text.Contains("\r\n", StringComparison.Ordinal);
-        if (!lfOnly) answer = answer.ReplaceLineEndings("\r\n");
+        answer = answer.ReplaceLineEndings(lfOnly ? "\n" : "\r\n");
         string proposed = AiText.KeepEdgeWhitespace(capture.Text, answer);
         if (string.Equals(proposed, capture.Text, StringComparison.Ordinal))
         {
@@ -358,22 +389,34 @@ internal sealed class FixService
         ClipboardSnapshot? restoreTo = capture.Saved;
         if (restoreTo != null && UserCopiedSince(capture))
         {
-            restoreTo = ClipboardBridge.Snapshot(_hwnd) ?? restoreTo;
+            restoreTo = ClipboardBridge.Snapshot(_hwnd);
+            if (restoreTo == null)
+            {
+                // The paste would go over a copy by the user that could not be saved.
+                RestoreAfterCapture(capture);
+                Notify("Text fix failed", "Another app held the clipboard, so nothing was changed.", isError: true);
+                return;
+            }
         }
 
-        ReplaceOutcome outcome = TextTarget.Replace(_hwnd, capture, proposed, config.PasteOnlyIfFocusUnchanged);
+        ReplaceOutcome outcome = TextTarget.Replace(
+            _hwnd, capture, proposed, config.PasteOnlyIfFocusUnchanged, out uint pasteSequence);
         switch (outcome)
         {
             case ReplaceOutcome.Pasted:
                 _pastedAt = Environment.TickCount64;
+                // With the restore turned off, the fixed text stays on the clipboard after the
+                // paste. A paste that fails still puts the clipboard back, in the cases below.
+                if (!config.RestoreClipboard) break;
                 if (restoreTo != null)
                 {
                     // The paste needs the clipboard to stay put for a moment: some hosts read it
                     // asynchronously after Ctrl+V returns. Restoring on a timer keeps the message
                     // thread free in the meantime.
                     _pendingRestore = restoreTo;
-                    _pendingPasteSequence = ClipboardBridge.SequenceNumber();
+                    _pendingPasteSequence = pasteSequence;
                     _pendingPasteText = proposed;
+                    _pendingCaptureText = capture.Text;
                     _restoreAttempts = 0;
                     Win32.SetTimer(_hwnd, RestoreTimerId, (uint)Math.Max(config.ClipboardRestoreDelayMs, 1), 0);
                 }
@@ -387,6 +430,11 @@ internal sealed class FixService
                 break;
 
             case ReplaceOutcome.FocusChanged:
+                // Ctrl+A left the whole field selected, and nothing is pasted over it.
+                if (capture.Mode == CaptureMode.WholeText)
+                {
+                    TextTarget.CollapseSelection(capture.Foreground, capture.Focus);
+                }
                 // A copy made while the request was out is the user's data. The fixed text can be
                 // made again; the copy cannot.
                 if (UserCopiedSince(capture))
@@ -401,6 +449,8 @@ internal sealed class FixService
                 // flagged transient, because a rewrite they never asked to keep has no business
                 // being archived in Win+V history or synced to their other devices.
                 bool handedOver = ClipboardBridge.SetText(proposed, _hwnd, transient: true);
+                // "Nothing was changed" must be true for the clipboard too.
+                if (!handedOver) RestoreOrRetry(capture.Saved);
                 Notify(
                     "Text not replaced",
                     !handedOver
@@ -414,7 +464,7 @@ internal sealed class FixService
             case ReplaceOutcome.Blocked:
                 // Replace can put the fixed text on the clipboard before it fails. Then
                 // RestoreAfterCapture sees a new sequence number and does not restore.
-                if (restoreTo != null) ClipboardBridge.RestoreOrClear(restoreTo, _hwnd);
+                RestoreOrRetry(restoreTo);
                 Notify(
                     "Windows blocked the paste",
                     "That window is running as administrator, so TextFix cannot type into it.",
@@ -423,11 +473,11 @@ internal sealed class FixService
 
             default:
                 // Ctrl+A left the whole field selected and the paste did not go out.
-                if (capture.Mode == CaptureMode.WholeText && TextTarget.StillFocused(capture))
+                if (capture.Mode == CaptureMode.WholeText)
                 {
-                    Keystrokes.CollapseSelection();
+                    TextTarget.CollapseSelection(capture.Foreground, capture.Focus);
                 }
-                if (restoreTo != null) ClipboardBridge.RestoreOrClear(restoreTo, _hwnd);
+                RestoreOrRetry(restoreTo);
                 Notify("Text fix failed", "Could not paste the fixed text.", isError: true);
                 break;
         }
@@ -445,6 +495,8 @@ internal sealed class FixService
     /// </summary>
     internal void FlushPendingRestore(bool fromTimer = false)
     {
+        // A new fix, a cancel or a quit: the look for a late copy cannot wait for its timer.
+        if (!fromTimer) SettleLateCopy();
         ClipboardSnapshot? snapshot = _pendingRestore;
         if (snapshot == null) return;
         Win32.KillTimer(_hwnd, RestoreTimerId);
@@ -454,7 +506,7 @@ internal sealed class FixService
         // user, and that copy stays.
         if (_pendingPasteText is string pasted
             && ClipboardBridge.SequenceNumber() != _pendingPasteSequence
-            && !string.Equals(ClipboardBridge.GetText(_hwnd, pasted.Length + 1), pasted, StringComparison.Ordinal))
+            && HoldsOtherText(pasted, _pendingCaptureText))
         {
             Log.Debug("The clipboard changed after the paste; left as it is");
             ForgetPendingRestore();
@@ -485,7 +537,66 @@ internal sealed class FixService
     {
         _pendingRestore = null;
         _pendingPasteText = null;
+        _pendingCaptureText = null;
         _restoreAttempts = 0;
+    }
+
+    /// <summary>
+    /// A capture that failed can get its answer late: the host copies after TextFix put the
+    /// clipboard back, and the text of the field is then what the user holds. So TextFix looks
+    /// one more time, after the time that a copy gets, and puts the snapshot back again.
+    /// </summary>
+    private void WatchForLateCopy(ClipboardSnapshot? saved, int afterMs)
+    {
+        if (saved == null) return;
+        _lateCopy = saved;
+        _lateCopySequence = ClipboardBridge.SequenceNumber();
+        Win32.SetTimer(_hwnd, LateCopyTimerId, (uint)Math.Max(afterMs, 1), 0);
+    }
+
+    internal void SettleLateCopy()
+    {
+        ClipboardSnapshot? saved = _lateCopy;
+        if (saved == null) return;
+        _lateCopy = null;
+        Win32.KillTimer(_hwnd, LateCopyTimerId);
+        // The sequence number also moves when a clipboard manager reads, so the text decides.
+        // Only a text counts: the copy that TextFix sent gives a text, and a picture or a file
+        // that came in this time is a copy by the user.
+        if (ClipboardBridge.SequenceNumber() == _lateCopySequence) return;
+        if (!Win32.IsClipboardFormatAvailable(Win32.CF_UNICODETEXT)) return;
+        string? was = saved.Text;
+        if (was != null && string.Equals(ClipboardBridge.GetText(_hwnd, was.Length + 1), was, StringComparison.Ordinal)) return;
+        Log.Debug("A host answered a copy late; the clipboard is put back again");
+        RestoreOrRetry(saved);
+    }
+
+    /// <summary>
+    /// Puts a snapshot back now. If another process holds the clipboard at this moment, the
+    /// restore timer tries again: the snapshot is the only copy of what the user had.
+    /// </summary>
+    private void RestoreOrRetry(ClipboardSnapshot? snapshot)
+    {
+        if (snapshot == null || ClipboardBridge.RestoreOrClear(snapshot, _hwnd)) return;
+        _pendingRestore = snapshot;
+        _pendingPasteText = null;
+        _pendingCaptureText = null;
+        _restoreAttempts = 0;
+        Win32.SetTimer(_hwnd, RestoreTimerId, RestoreRetryMs, 0);
+    }
+
+    /// <summary>
+    /// True when the clipboard holds something that is not one of the texts of TextFix. A
+    /// clipboard that has text but could not be read was busy: that is not a copy by the user,
+    /// and to read it as one would drop the snapshot.
+    /// </summary>
+    private bool HoldsOtherText(string own, string? alsoOwn)
+    {
+        int limit = Math.Max(own.Length, alsoOwn?.Length ?? 0) + 1;
+        string? now = ClipboardBridge.GetText(_hwnd, limit);
+        if (now == null) return !Win32.IsClipboardFormatAvailable(Win32.CF_UNICODETEXT);
+        return !string.Equals(now, own, StringComparison.Ordinal)
+            && !string.Equals(now, alsoOwn, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -493,21 +604,21 @@ internal sealed class FixService
     /// landed on it while the request was out. That is most likely the user copying something,
     /// and it is now what they are holding; the older snapshot would overwrite it.
     /// </summary>
-    private void RestoreAfterCapture(TextCapture? capture)
+    private void RestoreAfterCapture(TextCapture? capture, bool checkUserCopy = true)
     {
         // Ctrl+A left the whole field selected and nothing was pasted over it. With the text
         // still selected, the next key the user types would replace all of it.
-        if (capture is { Mode: CaptureMode.WholeText } && TextTarget.StillFocused(capture))
+        if (capture is { Mode: CaptureMode.WholeText })
         {
-            Keystrokes.CollapseSelection();
+            TextTarget.CollapseSelection(capture.Foreground, capture.Focus);
         }
         if (capture?.Saved == null) return;
-        if (UserCopiedSince(capture))
+        if (checkUserCopy && UserCopiedSince(capture))
         {
             Log.Debug("The clipboard changed during the request; left as it is");
             return;
         }
-        ClipboardBridge.RestoreOrClear(capture.Saved, _hwnd);
+        RestoreOrRetry(capture.Saved);
     }
 
     /// <summary>
@@ -521,8 +632,7 @@ internal sealed class FixService
     private bool UserCopiedSince(TextCapture capture)
     {
         if (ClipboardBridge.SequenceNumber() == capture.ClipboardSequence) return false;
-        string? now = ClipboardBridge.GetText(_hwnd, capture.Text.Length + 1);
-        return !string.Equals(now, capture.Text, StringComparison.Ordinal);
+        return HoldsOtherText(capture.Text, null);
     }
 
     private void ShowIndicator(AppConfig config, RECT caret, nint foreground, bool working)
@@ -537,7 +647,7 @@ internal sealed class FixService
         if (!_indicatorShown) return;
         _indicatorShown = false;
         ProgressPill.Hide();
-        _tray.SetTooltip(AgentWindow.IdleTooltip);
+        _tray.SetTooltip(_idleTooltip());
     }
 
     private void Notify(string title, string message, bool isError)

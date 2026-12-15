@@ -196,6 +196,13 @@ internal static class AiClient
             for (int attempt = 0; attempt < MaxAttempts; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                // A fallback can come after an error at the end of the budget. Do not send the
+                // text again when too little time is left: that attempt can only time out, and its
+                // minimum timeout would go past the deadline.
+                if (deadline - Environment.TickCount64 < MinBudgetedReadTimeoutMs)
+                {
+                    throw lastError ?? new AiException("Request timed out");
+                }
                 long started = Environment.TickCount64;
                 try
                 {
@@ -460,7 +467,14 @@ internal static class AiClient
                 && reason.ValueKind == JsonValueKind.String
                     ? reason.GetString()
                     : null;
-            Log.Debug("Finish reason: " + (finish ?? "none"));
+            // Only known values go to the log. The field is free text from the provider, and the
+            // log must never hold text.
+            Log.Debug("Finish reason: " + (finish switch
+            {
+                null => "none",
+                "stop" or "length" or "content_filter" or "error" or "tool_calls" => finish,
+                _ => "other",
+            }));
             switch (finish)
             {
                 case "length":
@@ -573,7 +587,9 @@ internal static class AiClient
         if (long.TryParse(raw, out long seconds))
         {
             if (seconds < 0) return -1;
-            return Math.Min(seconds * 1000, MaxRetryAfterMs);
+            // Clamped before the multiply: a very large value would overflow and wrap.
+            if (seconds >= MaxRetryAfterMs / 1000) return MaxRetryAfterMs;
+            return seconds * 1000;
         }
         if (DateTimeOffset.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.AdjustToUniversal, out DateTimeOffset when))

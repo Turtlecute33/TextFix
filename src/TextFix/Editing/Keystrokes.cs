@@ -50,20 +50,46 @@ internal static unsafe class Keystrokes
     /// field; and a modifier that the user lifts in the middle of a chord takes the Ctrl of the
     /// chord with it, so a plain "c" replaces the selection. To wait for the fingers is the only
     /// sure cure. A key that is tapped, such as F13 from a VIA board, is up already and costs
-    /// nothing. After the limit the old method is used as it was.
+    /// nothing.
+    ///
+    /// Returns false when a key that types is still down after the limit. The caller must not
+    /// send a chord then: the release of the modifiers would let the held key type into the
+    /// field. With only modifiers or lock keys down, the old method is safe and the result is
+    /// true.
     /// </summary>
-    internal static void WaitForKeysUp(int timeoutMs)
+    internal static bool WaitForKeysUp(int timeoutMs)
     {
         long deadline = Environment.TickCount64 + timeoutMs;
         while (AnyKeyDown())
         {
             if (Environment.TickCount64 >= deadline)
             {
-                Log.Debug("A key was still down after " + timeoutMs + " ms; sending the chord anyway");
-                return;
+                bool typing = TypingKeyDown();
+                Log.Debug("A key was still down after " + timeoutMs + " ms"
+                    + (typing ? "; it types, so no chord is sent" : "; sending the chord anyway"));
+                return !typing;
             }
             Thread.Sleep(5);
         }
+        return true;
+    }
+
+    /// <summary>
+    /// True for a key that types a character, moves the caret or runs a command when it repeats.
+    /// Not the modifiers, the lock keys or the IME keys: those can stay down and type nothing.
+    /// </summary>
+    private static bool IsTypingKey(int vk) =>
+        vk is 0x08 or 0x09 or 0x0D or 0x1B
+            or (>= 0x20 and <= 0x5A) or (>= 0x60 and <= 0x87)
+            or (>= 0xBA and <= 0xC0) or (>= 0xDB and <= 0xDF) or 0xE2;
+
+    private static bool TypingKeyDown()
+    {
+        for (int vk = 0x08; vk <= 0xFE; vk++)
+        {
+            if (IsTypingKey(vk) && (Win32.GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+        }
+        return false;
     }
 
     private static bool AnyKeyDown()
@@ -79,17 +105,30 @@ internal static unsafe class Keystrokes
     /// <summary>
     /// Sends the Right arrow, which puts the caret at the end of a selection and selects
     /// nothing. Used when Ctrl+A selected a whole field and nothing was pasted over it: with all
-    /// the text still selected, the next key the user types would replace it.
+    /// the text still selected, the next key the user types would replace it. The caller waits
+    /// for the keys of the hotkey and checks the focus (see TextTarget.CollapseSelection).
     /// </summary>
     internal static void CollapseSelection()
     {
-        // A cancel comes from the hotkey, so its keys can be down at this moment.
-        WaitForKeysUp(HotkeyReleaseWaitMs);
         if (ReleaseHeldModifiers()) Thread.Sleep(ModifierSettleMs);
         Span<INPUT> tap = [KeyEvent(VK.RIGHT, up: false), KeyEvent(VK.RIGHT, up: true)];
         bool blocked = LastSendBlocked;
         Send(tap);
         LastSendBlocked = blocked;
+    }
+
+    /// <summary>
+    /// Posts the Right arrow to one control. SendInput types into the window that has the focus,
+    /// so this is the way to a control that lost it: its field must not stay fully selected
+    /// until the user comes back and types.
+    /// </summary>
+    internal static void PostRightArrow(nint control)
+    {
+        // lParam: a repeat count of 1, the scan code and the extended-key flag. The key-up
+        // message has the two transition flags too.
+        nint down = 1 | ((nint)Win32.MapVirtualKey(VK.RIGHT, 0) << 16) | (1 << 24);
+        Win32.PostMessage(control, WM.KEYDOWN, VK.RIGHT, down);
+        Win32.PostMessage(control, WM.KEYUP, VK.RIGHT, down | unchecked((nint)0xC0000000u));
     }
 
     private static readonly int[] ModifierKeys =
@@ -151,7 +190,7 @@ internal static unsafe class Keystrokes
         if (delay <= 0)
         {
             if (Send(chord)) return true;
-            ReleaseControl();
+            ReleaseChord(key);
             return false;
         }
 
@@ -161,7 +200,7 @@ internal static unsafe class Keystrokes
             single[0] = chord[i];
             if (!Send(single))
             {
-                if (i > 0) ReleaseControl();
+                if (i > 0) ReleaseChord(key);
                 return false;
             }
             if (i < chord.Length - 1) Thread.Sleep(delay);
@@ -170,14 +209,14 @@ internal static unsafe class Keystrokes
     }
 
     /// <summary>
-    /// A chord that failed part-way may have left Ctrl down, and every key the user types after
-    /// that would arrive as a shortcut. Best effort: if the desktop refused the chord it may
-    /// refuse this too, and there is nothing further to try.
+    /// A chord that failed part-way may have left Ctrl or its key down. With Ctrl down, every
+    /// key the user types after that would arrive as a shortcut. Best effort: if the desktop
+    /// refused the chord it may refuse this too, and there is nothing further to try.
     /// </summary>
-    private static void ReleaseControl()
+    private static void ReleaseChord(ushort key)
     {
         bool blocked = LastSendBlocked;
-        Span<INPUT> up = [KeyEvent(VK.CONTROL, up: true)];
+        Span<INPUT> up = [KeyEvent(key, up: true), KeyEvent(VK.CONTROL, up: true)];
         Send(up);
         LastSendBlocked = blocked;
     }

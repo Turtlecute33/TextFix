@@ -41,11 +41,11 @@ internal static class Autostart
         if (string.IsNullOrEmpty(exe)) return;
         string expected = "\"" + exe + "\"";
         if (string.Equals(CurrentValue(), expected, StringComparison.OrdinalIgnoreCase)) return;
-        SetEnabled(true);
-        Log.Info("Restored the run-at-login entry; it did not match this executable");
+        if (SetEnabled(true)) Log.Info("Restored the run-at-login entry; it did not match this executable");
     }
 
-    internal static void SetEnabled(bool enabled)
+    /// <summary>False when the Run key could not be changed. The log has the reason.</summary>
+    internal static bool SetEnabled(bool enabled)
     {
         try
         {
@@ -53,21 +53,23 @@ internal static class Autostart
             if (!enabled)
             {
                 key.DeleteValue(ValueName, throwOnMissingValue: false);
-                return;
+                return true;
             }
             string? exe = Environment.ProcessPath;
             if (string.IsNullOrEmpty(exe))
             {
                 Log.Warn("Could not determine the executable path; run at login not enabled");
-                return;
+                return false;
             }
             // Quoted so a path containing spaces still launches, which the default
             // %LOCALAPPDATA%\Programs location guarantees it will.
             key.SetValue(ValueName, "\"" + exe + "\"", RegistryValueKind.String);
+            return true;
         }
         catch (Exception e)
         {
             Log.Warn("Could not update the Run key: " + e.GetType().Name);
+            return false;
         }
     }
 }

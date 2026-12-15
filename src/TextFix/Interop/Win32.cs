@@ -222,6 +222,19 @@ internal static unsafe partial class Win32
     [LibraryImport(User32, EntryPoint = "GetAsyncKeyState")]
     internal static partial short GetAsyncKeyState(int vKey);
 
+    [LibraryImport(User32, EntryPoint = "GetKeyboardLayoutList")]
+    internal static partial int GetKeyboardLayoutList(int nBuff, nint* lpList);
+
+    [LibraryImport(User32, EntryPoint = "MapVirtualKeyExW")]
+    internal static partial uint MapVirtualKeyEx(uint uCode, uint uMapType, nint dwhkl);
+
+    [LibraryImport(User32, EntryPoint = "ToUnicodeEx")]
+    internal static partial int ToUnicodeEx(
+        uint wVirtKey, uint wScanCode, byte* lpKeyState, char* pwszBuff, int cchBuff, uint wFlags, nint dwhkl);
+
+    [LibraryImport(User32, EntryPoint = "SetFocus")]
+    internal static partial nint SetFocus(nint hWnd);
+
     // ---- clipboard ----
 
     [LibraryImport(User32, EntryPoint = "OpenClipboard", SetLastError = true)]
@@ -248,6 +261,9 @@ internal static unsafe partial class Win32
 
     [LibraryImport(User32, EntryPoint = "EnumClipboardFormats", SetLastError = true)]
     internal static partial uint EnumClipboardFormats(uint format);
+
+    [LibraryImport(User32, EntryPoint = "CountClipboardFormats")]
+    internal static partial int CountClipboardFormats();
 
     [LibraryImport(User32, EntryPoint = "RegisterClipboardFormatW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     internal static partial uint RegisterClipboardFormat(string lpszFormat);
@@ -420,6 +436,7 @@ internal static unsafe partial class Win32
     internal const uint CF_DIBV5 = 17;
 
     internal const uint GMEM_MOVEABLE = 0x0002;
+    internal const uint GMEM_ZEROINIT = 0x0040;
 
     internal const uint DIB_RGB_COLORS = 0;
     internal const uint BI_RGB = 0;

@@ -19,6 +19,10 @@ internal sealed class TextCapture
     internal required CaptureMode Mode { get; init; }
     internal required nint Foreground { get; init; }
     internal required nint Focus { get; init; }
+    /// <summary>
+    /// The clipboard as it was before the probe. Always taken: a capture that ends with no paste
+    /// puts it back, also when the user turned off the restore after a paste.
+    /// </summary>
     internal ClipboardSnapshot? Saved { get; init; }
     internal RECT CaretRect { get; init; }
 
@@ -46,7 +50,6 @@ internal enum ReplaceOutcome
 internal sealed record CaptureOptions(
     bool AllowSelectAll,
     bool SkipPasswordFields,
-    bool TakeSnapshot,
     int SelectionProbeMs,
     int CopyTimeoutMs,
     int MaxChars);
@@ -101,15 +104,38 @@ internal static unsafe class TextTarget
         };
     }
 
+    /// <summary>
+    /// A snapshot that the cleanup of the last capture could not put back, because another
+    /// process held the clipboard. The caller tries again; the snapshot is the only copy.
+    /// </summary>
+    internal static ClipboardSnapshot? FailedRestore { get; private set; }
+
+    /// <summary>
+    /// The snapshot of a capture that failed after it sent a copy. The host can still answer
+    /// that copy, after the cleanup put the clipboard back. The caller looks one more time
+    /// later (see FixService.SettleLateCopy).
+    /// </summary>
+    internal static ClipboardSnapshot? LateCopy { get; private set; }
+
     internal static bool TryCapture(nint owner, CaptureOptions options, out TextCapture? capture, out string error)
     {
         capture = null;
         error = string.Empty;
+        FailedRestore = null;
+        LateCopy = null;
 
         nint foreground = Win32.GetForegroundWindow();
         if (foreground == 0)
         {
             error = "No window has focus.";
+            return false;
+        }
+        // A window of TextFix: the tray menu while it is open, for example. A copy from there
+        // would wait for an answer that does not come.
+        Win32.GetWindowThreadProcessId(foreground, out uint processId);
+        if (processId == (uint)Environment.ProcessId)
+        {
+            error = "Switch to the app with your text first.";
             return false;
         }
         nint focus = GetFocusWindow(foreground);
@@ -130,23 +156,40 @@ internal static unsafe class TextTarget
             return false;
         }
 
-        ClipboardSnapshot? saved = null;
-        if (options.TakeSnapshot)
+        // Before the clipboard is touched, so these two exits have nothing to put back.
+        Keystrokes.ClearSendBlocked();
+        if (!Keystrokes.WaitForKeysUp(Keystrokes.HotkeyReleaseWaitMs))
         {
-            saved = ClipboardBridge.Snapshot(owner);
-            if (saved == null)
-            {
-                // Going on would put the probe marker over a clipboard there is no copy of.
-                error = "Could not use the clipboard. Another app may be holding it.";
-                return false;
-            }
+            error = "Release the hotkey, then try again. Nothing was changed.";
+            return false;
         }
-        string? probeMarker = null;
+        // The wait can be long, and the keys below go to the focus. It must still be the window
+        // and the control that passed the checks above.
+        if (!Focused(foreground, focus))
+        {
+            error = "Focus changed before TextFix could read the text.";
+            return false;
+        }
+
+        // Taken after the wait: a copy that the user made in that time is in the snapshot.
+        ClipboardSnapshot? saved = ClipboardBridge.Snapshot(owner);
+        if (saved == null)
+        {
+            // Going on would put the probe marker over a clipboard there is no copy of.
+            error = "Could not use the clipboard. Another app may be holding it.";
+            return false;
+        }
+        // True after a probe marker went onto the clipboard.
+        bool wrote = false;
+        // True after a copy went out. The host can answer it at any time after that.
+        bool copySent = false;
         // True after Ctrl+A went out. A failure after that must not leave the field selected:
         // with all the text selected, the next key that the user types would replace it.
         bool selectedAll = false;
         // True when the focus moved before Ctrl+A could go out.
         bool focusLost = false;
+        // True when each copy of the whole field gave a different text.
+        bool unsettled = false;
 
         // Every failure below happens after the clipboard has been overwritten with a probe
         // marker, so failing has to put the user's clipboard back. Nothing else in the pipeline
@@ -154,34 +197,29 @@ internal static unsafe class TextTarget
         // rather than assigned because a local function cannot touch an out parameter.
         string Cleanup(string message)
         {
-            if (selectedAll)
+            if (selectedAll) CollapseSelection(foreground, focus);
+            // An empty snapshot can also be content that could not be copied. A clipboard that
+            // TextFix did not write to is not cleared for it.
+            if ((wrote || !saved.IsEmpty) && !ClipboardBridge.RestoreOrClear(saved, owner))
             {
-                nint now = Win32.GetForegroundWindow();
-                if (now == foreground && (focus == 0 || GetFocusWindow(now) == focus))
-                {
-                    Keystrokes.CollapseSelection();
-                }
+                FailedRestore = saved;
             }
-            if (saved != null) ClipboardBridge.RestoreOrClear(saved, owner);
-            else if (probeMarker != null
-                && ClipboardBridge.GetText(owner, probeMarker.Length + 1) == probeMarker)
+            else if (copySent)
             {
-                ClipboardBridge.Clear(owner);
+                LateCopy = saved;
             }
             return message;
         }
 
-        Keystrokes.ClearSendBlocked();
-        Keystrokes.WaitForKeysUp(Keystrokes.HotkeyReleaseWaitMs);
-
         // Park a marker on the clipboard so the copy below is detectable even on a desktop with
         // other clipboard writers running.
-        probeMarker = ClipboardBridge.NewProbeMarker();
+        string probeMarker = ClipboardBridge.NewProbeMarker();
         if (!ClipboardBridge.SetText(probeMarker, owner, transient: true))
         {
             error = Cleanup("Could not use the clipboard. Another app may be holding it.");
             return false;
         }
+        wrote = true;
         uint baseline = ClipboardBridge.SequenceNumber();
 
         if (!Keystrokes.SendCtrlChord(VK.KEY_C))
@@ -191,13 +229,22 @@ internal static unsafe class TextTarget
                 : "Could not send keys to that window.");
             return false;
         }
+        copySent = true;
 
         CaptureMode mode = CaptureMode.Selection;
         string? text = ClipboardBridge.WaitForCopy(
             probeMarker, baseline, options.SelectionProbeMs, owner, options.MaxChars);
         Log.Debug("Selection probe: " + (text == null ? "nothing selected" : text.Length + " characters"));
 
-        if (string.IsNullOrWhiteSpace(text))
+        if (text != null && string.IsNullOrWhiteSpace(text))
+        {
+            // Spaces or a line break are a selection too. Select All must not follow: the fix
+            // would replace the whole field.
+            error = Cleanup("The selection has no text.");
+            return false;
+        }
+
+        if (text == null)
         {
             if (ClipboardBridge.HoldsCopyWithoutText(baseline))
             {
@@ -221,8 +268,7 @@ internal static unsafe class TextTarget
             {
                 // Ctrl+A goes to the focus. If the user moved on, it would select, and the copy
                 // would send, the text of another window.
-                nint now = Win32.GetForegroundWindow();
-                if (now != foreground || (focus != 0 && GetFocusWindow(now) != focus))
+                if (!Focused(foreground, focus))
                 {
                     focusLost = true;
                     return null;
@@ -231,31 +277,29 @@ internal static unsafe class TextTarget
                 selectedAll = true;
                 Thread.Sleep(settleMs);
 
-                probeMarker = ClipboardBridge.NewProbeMarker();
-                if (!ClipboardBridge.SetText(probeMarker, owner, transient: true)) return null;
-                uint mark = ClipboardBridge.SequenceNumber();
-                if (!Keystrokes.SendCtrlChord(VK.KEY_C, chordDelayMs)) return null;
-                string? copied = ClipboardBridge.WaitForCopy(
-                    probeMarker, mark, options.CopyTimeoutMs, owner, options.MaxChars);
-                if (copied == null) return null;
                 // A host that was slow can answer the first copy only now, with the selection and
-                // not the field. The field is fully selected at this point, so that text would
-                // replace all of it. Wait a moment and use the answer that comes last.
-                uint seen = ClipboardBridge.SequenceNumber();
-                Thread.Sleep(50);
-                if (ClipboardBridge.SequenceNumber() != seen)
+                // not the field. The field is fully selected at this point, so the fix of that
+                // text would replace all of it. The text is used only when one more copy gives
+                // the same text.
+                string? copied = null;
+                for (int copy = 0; copy < 3; copy++)
                 {
-                    string? later = ClipboardBridge.GetText(owner, options.MaxChars);
-                    if (!string.IsNullOrEmpty(later) && !string.Equals(later, probeMarker, StringComparison.Ordinal))
-                    {
-                        return later;
-                    }
+                    string marker = ClipboardBridge.NewProbeMarker();
+                    if (!ClipboardBridge.SetText(marker, owner, transient: true)) return null;
+                    uint mark = ClipboardBridge.SequenceNumber();
+                    if (!Keystrokes.SendCtrlChord(VK.KEY_C, chordDelayMs)) return null;
+                    string? answer = ClipboardBridge.WaitForCopy(
+                        marker, mark, options.CopyTimeoutMs, owner, options.MaxChars);
+                    // No answer to the copy that confirms: the text that came first is the answer.
+                    if (answer == null || string.Equals(answer, copied, StringComparison.Ordinal)) return copied;
+                    copied = answer;
                 }
-                return copied;
+                unsettled = true;
+                return null;
             }
 
             text = ReadWholeField(Keystrokes.ChordSettleMs, null);
-            if (string.IsNullOrWhiteSpace(text))
+            if (string.IsNullOrWhiteSpace(text) && !unsettled)
             {
                 // One slower retry: spaced-out key events and a longer settle. It is idempotent -
                 // selecting and copying twice changes nothing in the field - and it costs a few
@@ -268,15 +312,18 @@ internal static unsafe class TextTarget
             {
                 error = Cleanup(focusLost
                     ? "Focus changed before TextFix could read the text."
-                    : "Could not read any text from that field.");
+                    : unsettled
+                        ? "That app answers the copy too slowly. Nothing was changed. Try again."
+                        : "Could not read any text from that field.");
                 return false;
             }
             mode = CaptureMode.WholeText;
         }
 
-        if (string.IsNullOrWhiteSpace(text))
+        // A text that came while a different window had the focus is not the text of this field.
+        if (!Focused(foreground, focus))
         {
-            error = Cleanup("There is no text to fix here.");
+            error = Cleanup("Focus changed before TextFix could read the text.");
             return false;
         }
 
@@ -293,26 +340,50 @@ internal static unsafe class TextTarget
         return true;
     }
 
-    /// <summary>True when the window and the control of the capture still have the focus.</summary>
-    internal static bool StillFocused(TextCapture capture)
+    private static bool Focused(nint foreground, nint focus)
     {
-        nint foreground = Win32.GetForegroundWindow();
-        return foreground == capture.Foreground
-            && (capture.Focus == 0 || GetFocusWindow(foreground) == capture.Focus);
+        nint now = Win32.GetForegroundWindow();
+        return now == foreground && (focus == 0 || GetFocusWindow(now) == focus);
     }
 
-    internal static ReplaceOutcome Replace(nint owner, TextCapture capture, string replacement, bool requireSameFocus)
+    /// <summary>True when the window and the control of the capture still have the focus.</summary>
+    internal static bool StillFocused(TextCapture capture) => Focused(capture.Foreground, capture.Focus);
+
+    /// <summary>
+    /// Removes the selection that Ctrl+A made, after a capture that ends with no paste. With all
+    /// the text still selected, the next key that the user types would replace it.
+    /// </summary>
+    internal static void CollapseSelection(nint foreground, nint focus)
     {
-        if (requireSameFocus)
+        if (Focused(foreground, focus))
         {
-            nint foreground = Win32.GetForegroundWindow();
-            nint focus = GetFocusWindow(foreground);
-            bool sameWindow = foreground == capture.Foreground;
-            bool sameControl = capture.Focus == 0 || focus == capture.Focus;
-            if (!sameWindow || !sameControl) return ReplaceOutcome.FocusChanged;
+            // A cancel comes from the hotkey, so its keys can be down at this moment. The focus
+            // is checked again after the wait: it can change while the wait runs.
+            bool keysUp = Keystrokes.WaitForKeysUp(Keystrokes.HotkeyReleaseWaitMs);
+            if (keysUp && Focused(foreground, focus))
+            {
+                Keystrokes.CollapseSelection();
+                return;
+            }
         }
+        // The window lost the focus, or a key that types is still down. A key from SendInput
+        // would go to a different window, or would release the modifiers of the held key. The
+        // control gets the key as a message.
+        if (focus != 0) Keystrokes.PostRightArrow(focus);
+    }
+
+    /// <param name="pasteSequence">
+    /// The clipboard sequence number just after the text went onto the clipboard, before the
+    /// keys. A copy that the user makes while the keys go out then shows as a change.
+    /// </param>
+    internal static ReplaceOutcome Replace(
+        nint owner, TextCapture capture, string replacement, bool requireSameFocus, out uint pasteSequence)
+    {
+        pasteSequence = 0;
+        if (requireSameFocus && !StillFocused(capture)) return ReplaceOutcome.FocusChanged;
 
         if (!ClipboardBridge.SetText(replacement, owner, transient: true)) return ReplaceOutcome.Failed;
+        pasteSequence = ClipboardBridge.SequenceNumber();
 
         Keystrokes.ClearSendBlocked();
         if (!Keystrokes.SendCtrlChord(VK.KEY_V))

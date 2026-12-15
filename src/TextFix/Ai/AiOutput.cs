@@ -140,7 +140,9 @@ internal static class AiText
     /// </summary>
     internal static string Unwrap(string raw, string prompt)
     {
-        string text = raw.Trim();
+        // Sanitize, not only Trim: an invisible mark at an edge (a byte order mark, a zero width
+        // space) would hide the fence, and the tags would then be pasted.
+        string text = Sanitize(raw);
         if (text.Length < 7 || text[0] != '<') return raw;
         int close = text.IndexOf('>');
         if (close < 2) return raw;
