@@ -46,7 +46,7 @@ bool Desktop::setText(const QString &text) {
 bool Desktop::isTerminal(const Focus &focus) {
     static const QRegularExpression pattern(
         "\\b(kitty|alacritty|ghostty|foot|footclient|wezterm|gnome-terminal|org\\.gnome\\.Terminal|ptyxis|kgx|org\\.gnome\\.Console|konsole"
-        "|xterm|urxvt|tilix|terminator|xfce4-terminal|lxterminal|qterminal|terminology|blackbox"
+        "|xterm|urxvt|rxvt|putty|mlterm|zutty|tilix|terminator|xfce4-terminal|lxterminal|qterminal|terminology|blackbox"
         "|mate-terminal|deepin-terminal|io\\.elementary\\.terminal|com\\.system76\\.CosmicTerm|cosmic-term|st"
         "|rio|warp|tabby|hyper|sakura|guake|yakuake|tilda|contour|cool-retro-term|termite|termius)\\b"
         "|\\borg\\.omarchy\\.|\\bTUI\\.",
@@ -106,9 +106,12 @@ Focus LinuxDesktop::focus() {
 }
 
 bool LinuxDesktop::shortcut(const Focus &target, const QString &key) {
-    if (target.id.isEmpty() || focus().id != target.id) return false;
     // "Right" goes with no modifier: it puts the caret at the end of a selection.
     const bool plain = key == "Right";
+    // Hyprland sends a key to the window with this address, so "Right" also gets to a window
+    // that lost the focus. The field there must not stay fully selected. Each other key
+    // needs the focus: it reads or changes the text.
+    if (target.id.isEmpty() || (!(m_hyprland && plain) && focus().id != target.id)) return false;
     const QString mods = plain ? "" : "CTRL";
     if (m_hyprland) {
         // IDs and keys are validated; no input text or secrets ever become shell/Lua code.
@@ -168,8 +171,10 @@ ClipboardData LinuxDesktop::snapshot() {
 QString LinuxDesktop::text(bool *ok) {
     if (m_wayland && !ownsClipboard()) {
         const auto result = runTool("wl-paste", {"--no-newline", "--type", "text"});
-        *ok = result.ok;
-        return QString::fromUtf8(result.output);
+        // A clipboard with a picture or a file and no text. As on X11, it reads as an empty
+        // text: the caller must not see it as a clipboard that it could not read.
+        *ok = result.ok || result.diagnostic.contains("No suitable type");
+        return QString::fromUtf8(result.ok ? result.output : QByteArray());
     }
     *ok = true;
     return QGuiApplication::clipboard()->text();
@@ -182,9 +187,15 @@ bool LinuxDesktop::write(const ClipboardData &data) {
         const auto it = data.formats.constBegin();
         // Sensitive hints are supported by newer wl-clipboard. Older versions still work,
         // with their normal clipboard history behavior, which is documented in the README.
-        static const bool sensitive = runTool("wl-copy", {"--help"}).output.contains("--sensitive");
+        // Asked again after a call that failed, or one slow start would turn the hint off
+        // until the agent starts again.
+        static int sensitive = -1;
+        if (sensitive < 0) {
+            const auto help = runTool("wl-copy", {"--help"});
+            if (help.ok || !help.output.isEmpty()) sensitive = help.output.contains("--sensitive");
+        }
         QStringList args{"--type", it.key()};
-        if (sensitive) args.append("--sensitive");
+        if (sensitive > 0) args.append("--sensitive");
         return runTool("wl-copy", args, it.value()).ok;
     }
     auto *mime = new QMimeData;

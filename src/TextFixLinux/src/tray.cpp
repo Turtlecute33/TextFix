@@ -35,7 +35,9 @@ void Tray::notify(const QString &text, int timeout) {
     const quint64 serial = ++m_serial;
     m_clearWhenKnown = false;
     ++m_waiting;
-    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message, 3000), this);
+    // Wait the default D-Bus time for the number. A slow daemon still shows the notification, and
+    // without its number TextFix cannot replace or close it.
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, serial](QDBusPendingCallWatcher *call) {
         call->deleteLater();
         --m_waiting;

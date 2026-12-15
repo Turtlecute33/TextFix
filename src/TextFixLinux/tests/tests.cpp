@@ -8,8 +8,10 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLocale>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QProcess>
@@ -27,20 +29,29 @@ public:
     Focus active{"window1", "editor"};
     QStringList keys;
     bool available = true;
+    // False plays a clipboard that the helper cannot read as text.
+    bool readable = true;
     std::function<void()> beforeCopy;
+    // When set: what each copy puts on the clipboard, in sequence. An empty entry is a copy
+    // that the application has not answered yet.
+    QStringList answers;
     QString name() const override { return "Test desktop"; }
     QString check(bool) const override { return {}; }
     Focus focus() override { return active; }
     bool shortcut(const Focus &target, const QString &key) override {
         if (target.id != active.id) return false;
         keys.append(key);
-        if (key == "C") { if (beforeCopy) beforeCopy(); if (!selection.isEmpty()) clipboard = selection; }
+        if (key == "C") {
+            if (beforeCopy) beforeCopy();
+            if (!answers.isEmpty()) { const QString answer = answers.takeFirst(); if (!answer.isEmpty()) clipboard = answer; }
+            else if (!selection.isEmpty()) clipboard = selection;
+        }
         if (key == "A") selection = whole;
         if (key == "V") pasted = clipboard;
         return true;
     }
     ClipboardData snapshot() override { return {{{"text/plain", clipboard.toUtf8()}}, available}; }
-    QString text(bool *ok) override { *ok = true; return clipboard; }
+    QString text(bool *ok) override { *ok = readable; return readable ? clipboard : QString(); }
     bool write(const ClipboardData &data) override {
         if (!data.valid) return false;
         clipboard = data.formats.isEmpty() ? "" : QString::fromUtf8(data.formats.first());
@@ -149,6 +160,66 @@ private slots:
         if (bus.isEmpty()) qunsetenv("DBUS_SESSION_BUS_ADDRESS"); else qputenv("DBUS_SESSION_BUS_ADDRESS", bus);
         QCOMPARE(desktop.clipboard, "original clipboard");
     }
+    void actionsWithAWrongShapeAreAnErrorAndTheFileIsKept() {
+        QTemporaryDir dir;
+        const QByteArray file = R"({"provider":"payperq","actions":{"prompt":"my prompt"}})";
+        write(dir.filePath("config.json"), file);
+        QString error;
+        const auto config = Config::load(dir.path(), &error);
+        QVERIFY(!error.isEmpty());
+        // The other settings of the file still apply.
+        QCOMPARE(config.value("provider").toString(), "payperq");
+        FakeDesktop desktop;
+        Backend backend(&desktop, dir.path());
+        QVERIFY(backend.save(Config::defaults().toVariantMap(), {}, false));
+        QFile kept(dir.filePath("config.json.bad"));
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), file);
+        QVERIFY(!QFile::exists(dir.filePath("config.json.bad.new")));
+    }
+    void valuesOfTheWrongTypeKeepTheDefaultAndAreAnError() {
+        QTemporaryDir dir;
+        write(dir.filePath("config.json"), R"({"dryRun":"true","maxInputLength":500,"customModel":null,"actions":[{"enabled":"no","prompt":"mine"}]})");
+        QString error;
+        const auto config = Config::load(dir.path(), &error);
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(config.value("dryRun").toBool(true), false);
+        QCOMPARE(config.value("maxInputLength").toInt(), 500);
+        QCOMPARE(config.value("customModel").toString(), "");
+        const auto action = config.value("actions").toArray()[0].toObject();
+        QCOMPARE(action.value("enabled").toBool(), true);
+        QCOMPARE(action.value("prompt").toString(), "mine");
+        // A null alone is not an error: it is the same as a key that is not there.
+        write(dir.filePath("config.json"), R"({"customModel":null})");
+        error.clear();
+        Config::load(dir.path(), &error);
+        QVERIFY(error.isEmpty());
+    }
+    void moreThanTwoActionsStayInTheFile() {
+        QTemporaryDir dir;
+        write(dir.filePath("config.json"), R"({"actions":[{"prompt":"one"},{"prompt":"two"},{"name":"Third","prompt":"three"}]})");
+        QString error;
+        const auto actions = Config::load(dir.path(), &error).value("actions").toArray();
+        QVERIFY(error.isEmpty());
+        QCOMPARE(actions.size(), 3);
+        QCOMPARE(actions[2].toObject().value("prompt").toString(), "three");
+    }
+    void aKeyWithACharacterThatNoKeyHasIsRefused() {
+        QTemporaryDir dir;
+        // No session bus, so secret-tool cannot read a real key here.
+        const QByteArray bus = qgetenv("DBUS_SESSION_BUS_ADDRESS");
+        qputenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + dir.filePath("no-dbus").toUtf8());
+        qputenv("TEXTFIX_API_KEY", "test-key\r\nX-Other: 1");
+        QString error;
+        QVERIFY(Config::secret("openrouter", &error).isEmpty());
+        QVERIFY(!error.isEmpty());
+        qputenv("TEXTFIX_API_KEY", " test-key\n");
+        error.clear();
+        QCOMPARE(Config::secret("openrouter", &error), "test-key");
+        QVERIFY(error.isEmpty());
+        qunsetenv("TEXTFIX_API_KEY");
+        if (bus.isEmpty()) qunsetenv("DBUS_SESSION_BUS_ADDRESS"); else qputenv("DBUS_SESSION_BUS_ADDRESS", bus);
+    }
     void untouchedOldPromptMovesToTheNewOne() {
         QTemporaryDir dir;
         QJsonObject old{{"actions", QJsonArray{QJsonObject{{"prompt", QString(Config::legacyFixPrompts().first()).replace("\n", "\r\n")}},
@@ -160,6 +231,13 @@ private slots:
         QCOMPARE(actions[1].toObject().value("prompt").toString(), "mine");
         QVERIFY(Config::fixPrompt().contains(QString::fromUtf8("\xF0\x9F\x8E\x89")));
         QVERIFY(Config::fixPrompt().endsWith("<text-{nonce}>\n{text}\n</text-{nonce}>"));
+        // The prompts from before the fence, as a config.json of an old Windows agent has them.
+        QJsonObject older{{"actions", QJsonArray{QJsonObject{{"prompt", Config::legacyFixPrompts().last()}},
+                                                   QJsonObject{{"prompt", Config::legacyRewritePrompt()}}}}};
+        write(dir.filePath("config.json"), QJsonDocument(older).toJson());
+        const auto moved = Config::load(dir.path(), &error).value("actions").toArray();
+        QCOMPARE(moved[0].toObject().value("prompt").toString(), Config::fixPrompt());
+        QCOMPARE(moved[1].toObject().value("prompt").toString(), Config::rewritePrompt());
     }
     void modelListStartsWithTheDefaultAndChecksCustomSlugs() {
         for (const QString provider : {"openrouter", "payperq"})
@@ -335,7 +413,8 @@ private slots:
         backend.start(0);
         QTRY_VERIFY(!backend.busy());
         QVERIFY(desktop.pasted.isEmpty());
-        QCOMPARE(desktop.keys, QStringList({"C", "A", "C", "Right"}));
+        // The third copy confirms the text of the field.
+        QCOMPARE(desktop.keys, QStringList({"C", "A", "C", "C", "Right"}));
         QCOMPARE(desktop.clipboard, "original clipboard");
         // A selection of the user is not touched.
         FakeDesktop selected;
@@ -344,6 +423,102 @@ private slots:
         second.start(0);
         QTRY_VERIFY(!second.busy());
         QCOMPARE(selected.keys, QStringList({"C"}));
+    }
+    void lateCopyOfTheSelectionIsNotTakenAsTheWholeField() {
+        QTemporaryDir dir;
+        configure(dir.path());
+        FakeDesktop desktop;
+        // A slow application: no answer to the first copy in time, then the selection, then the field.
+        desktop.answers = {"", "selected part", "whole field", "whole field"};
+        Backend backend(&desktop, dir.path());
+        backend.start(0);
+        QTRY_VERIFY(!backend.busy());
+        QCOMPARE(desktop.pasted, "WHOLE FIELD");
+        // Three different answers: there is no text to trust, so nothing is pasted.
+        FakeDesktop unstable;
+        unstable.answers = {"", "one", "two", "three"};
+        Backend second(&unstable, dir.path());
+        second.start(0);
+        QTRY_VERIFY(!second.busy());
+        QVERIFY(unstable.pasted.isEmpty());
+        QCOMPARE(unstable.keys.last(), "Right");
+        QCOMPARE(unstable.clipboard, "original clipboard");
+    }
+    void lateAnswerToTheCopyThatConfirmsIsNotACopyByTheUser() {
+        QTemporaryDir dir;
+        auto config = Config::defaults();
+        config.insert("dryRun", true);
+        config.insert("selectionProbeMs", 100);
+        config.insert("copyTimeoutMs", 100);
+        QString error;
+        QVERIFY(Config::save(dir.path(), config, &error));
+        FakeDesktop desktop;
+        // No selection, then the field. The copy that confirms gets no answer in its time.
+        desktop.answers = {"", "whole field", ""};
+        Backend backend(&desktop, dir.path());
+        // The answer comes while the request runs.
+        connect(&backend, &Backend::changed, this, [&] { if (backend.status().startsWith("Waiting")) desktop.clipboard = "whole field"; });
+        backend.start(0);
+        QTRY_VERIFY(!backend.busy());
+        QCOMPARE(desktop.pasted, "WHOLE FIELD");
+        backend.flushRestore();
+        QCOMPARE(desktop.clipboard, "original clipboard");
+    }
+    void aCopyThatCannotBeReadDoesNotSelectAll() {
+        QTemporaryDir dir;
+        configure(dir.path());
+        FakeDesktop desktop;
+        // The copy gives a picture: the helper has no text to read from here.
+        desktop.beforeCopy = [&] { desktop.readable = false; };
+        Backend backend(&desktop, dir.path());
+        backend.start(0);
+        QTRY_VERIFY(!backend.busy());
+        QCOMPARE(desktop.keys, QStringList({"C"}));
+        QVERIFY(desktop.pasted.isEmpty());
+        desktop.readable = true;
+        QCOMPARE(desktop.clipboard, "original clipboard");
+    }
+    void cancelDuringTheCaptureGivesTheClipboardBack() {
+        QTemporaryDir dir;
+        configure(dir.path());
+        FakeDesktop desktop;
+        desktop.answers = {""};
+        Backend backend(&desktop, dir.path());
+        backend.start(0);
+        // The copy lands before TextFix looked at the clipboard again.
+        desktop.clipboard = "late copy of the selection";
+        backend.cancel();
+        QCOMPARE(desktop.clipboard, "original clipboard");
+        // And a copy that lands after the cancel.
+        desktop.clipboard = "late copy of the selection";
+        QTRY_COMPARE(desktop.clipboard, "original clipboard");
+        QVERIFY(desktop.pasted.isEmpty());
+    }
+    void cancelWithNoRequestKeepsTheFixedTextForThePaste() {
+        QTemporaryDir dir;
+        configure(dir.path());
+        FakeDesktop desktop;
+        Backend backend(&desktop, dir.path());
+        backend.start(0);
+        QTRY_VERIFY(!backend.busy());
+        QCOMPARE(desktop.clipboard, "ROUGH TEXT");
+        // The application can still read the clipboard for its paste.
+        backend.cancel();
+        QCOMPARE(desktop.clipboard, "ROUGH TEXT");
+        backend.flushRestore();
+        QCOMPARE(desktop.clipboard, "original clipboard");
+    }
+    void lateCopyAfterThePasteIsNotACopyByTheUser() {
+        QTemporaryDir dir;
+        configure(dir.path());
+        FakeDesktop desktop;
+        Backend backend(&desktop, dir.path());
+        backend.start(0);
+        QTRY_VERIFY(!backend.busy());
+        // The application answers a copy of the capture again, after the paste.
+        desktop.clipboard = "rough text";
+        backend.flushRestore();
+        QCOMPARE(desktop.clipboard, "original clipboard");
     }
     void terminalIsRefusedBeforeAnyKey() {
         QTemporaryDir dir;
@@ -679,6 +854,74 @@ private slots:
         const QString screenshot = qEnvironmentVariable("TEXTFIX_TEST_SCREENSHOT");
         if (!screenshot.isEmpty()) QVERIFY(window->grabWindow().save(screenshot));
         window->hide();
+    }
+    void settingsKeepsKeysEditsAndLists() {
+        QTemporaryDir dir;
+        configure(dir.path());
+        write(dir.filePath("language"), "it\n");
+        FakeDesktop desktop;
+        Backend backend(&desktop, dir.path());
+        Theme theme(dir.path(), dir.filePath("language"));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        auto eval = [window](const QString &code) { return QQmlExpression(qmlContext(window), window, code).evaluate(); };
+        QVERIFY(QMetaObject::invokeMethod(window, "open"));
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+        // Escape closes an open list first, and only then the window.
+        eval("provider.forceActiveFocus(); provider.popup.open()");
+        QTRY_VERIFY(eval("provider.popup.opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!eval("provider.popup.visible").toBool());
+        QVERIFY(window->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(window, "open"));
+        QTRY_VERIFY(window->isVisible());
+        // The same provider again keeps the typed key. Another provider clears it.
+        eval("apiKey.text = 'typed-key'; provider.activated(provider.currentIndex)");
+        QCOMPARE(eval("apiKey.text").toString(), "typed-key");
+        QVERIFY(!eval("win.dirty").toBool());
+        eval("provider.currentIndex = 1; provider.activated(1)");
+        QVERIFY(eval("apiKey.text").toString().isEmpty());
+        QVERIFY(eval("win.dirty").toBool());
+        eval("provider.currentIndex = 0; provider.activated(0)");
+        // A change of language also changes the last entry of the model list.
+        QVERIFY(eval("modelBox.model[modelBox.model.length - 1]").toString() != QString::fromUtf8("Custom model slug…"));
+        write(dir.filePath("language"), "zz\n");
+        QTRY_COMPARE(eval("modelBox.model[modelBox.model.length - 1]").toString(), QString::fromUtf8("Custom model slug…"));
+        // Save keeps a key that the user wrote in config.json after the window got changes.
+        eval("retention.checked = false; win.dirty = true");
+        auto config = QJsonObject::fromVariantMap(backend.settings());
+        config.insert("clipboardRestoreDelayMs", 800);
+        QString error;
+        QVERIFY(Config::save(dir.path(), config, &error));
+        eval("win.save()");
+        QVERIFY(!eval("win.dirty").toBool());
+        const auto saved = Config::load(dir.path(), &error);
+        QVERIFY(error.isEmpty());
+        QCOMPARE(saved.value("clipboardRestoreDelayMs").toInt(), 800);
+        QCOMPARE(saved.value("zeroDataRetention").toBool(), false);
+        window->hide();
+    }
+    void languageFileThatIsNotATagUsesTheSystemLanguage() {
+        QTemporaryDir dir;
+        write(dir.filePath("language"), "it_IT\n");
+        Theme theme(dir.path(), dir.filePath("language"));
+        // The language of the system when it is a tag, and "en" if not (the C locale).
+        QString system = QLocale::system().bcp47Name();
+        if (!QRegularExpression("^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$").match(system).hasMatch()) system = "en";
+        QCOMPARE(theme.property("language").toString(), system);
+        write(dir.filePath("language"), "es-419\n");
+        QTRY_COMPARE(theme.property("language").toString(), "es-419");
+        write(dir.filePath("language"), "\n");
+        QTRY_COMPARE(theme.property("language").toString(), system);
     }
     void commandLineFilterAndSingleInstance() {
         QTemporaryDir dir;

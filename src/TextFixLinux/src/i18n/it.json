@@ -28,6 +28,8 @@
   "Add your API key in Settings.": "Aggiungi la tua chiave API nelle impostazioni.",
   "Fixing text… Press the shortcut again to cancel.": "Correzione in corso… Ripeti la scorciatoia per annullare.",
   "Could not read clipboard text.": "Impossibile leggere il testo dagli appunti.",
+  "The application answers the copy too slowly. Nothing was changed. Try again.": "L'applicazione risponde troppo lentamente alla copia. Non è cambiato nulla. Riprova.",
+  "The API key has a character that a key cannot have. Save the key again in Settings.": "La chiave API contiene un carattere che una chiave non può avere. Salvala di nuovo nelle impostazioni.",
   "Could not preserve the clipboard. Copy some text first, then try again.": "Impossibile conservare gli appunti. Copia prima del testo, poi riprova.",
   "Could not write to the clipboard.": "Impossibile scrivere negli appunti.",
   "Could not copy from the focused window.": "Impossibile copiare dalla finestra attiva.",

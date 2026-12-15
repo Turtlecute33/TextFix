@@ -17,12 +17,14 @@ Backend::Backend(Desktop *desktop, const QString &directory, QObject *parent, co
     m_status = m_loadError.isEmpty() ? m_readyStatus : m_loadError;
     m_probe.setInterval(60);
     m_restore.setSingleShot(true);
+    m_lateGuard.setSingleShot(true);
+    connect(&m_lateGuard, &QTimer::timeout, this, &Backend::settleLateCopy);
     connect(&m_probe, &QTimer::timeout, this, [this] { probe(m_whole); });
     connect(&m_restore, &QTimer::timeout, this, &Backend::flushRestore);
     connect(&m_ai, &AiClient::finished, this, &Backend::completed);
 }
 
-Backend::~Backend() { cancel(); flushRestore(); }
+Backend::~Backend() { cancel(); flushRestore(); settleLateCopy(); }
 
 void Backend::retranslate() {
     const QString ready = tr("Ready");
@@ -84,8 +86,12 @@ bool Backend::save(const QVariantMap &values, const QString &key, bool startAtLo
         // The file that TextFix could not read is the work of the user. Keep it adjacent to
         // the new file, as the other agents do. Do not write over it.
         const QString path = m_directory + "/config.json";
-        QFile::remove(path + ".bad");
-        if (!QFile::copy(path, path + ".bad")) {
+        // The copy is made first. An old config.json.bad goes away only when the new one exists.
+        QFile::remove(path + ".bad.new");
+        if (!QFile::copy(path, path + ".bad.new")
+            || (QFile::exists(path + ".bad") && !QFile::remove(path + ".bad"))
+            || !QFile::rename(path + ".bad.new", path + ".bad")) {
+            QFile::remove(path + ".bad.new");
             setStatus(tr("Could not keep the old config.json as config.json.bad. Nothing was saved.")); return false;
         }
         error.clear();
@@ -98,7 +104,10 @@ bool Backend::save(const QVariantMap &values, const QString &key, bool startAtLo
         QDir().mkpath(autostartDirectory);
         QSaveFile file(path);
         QString executable = QCoreApplication::applicationFilePath();
+        // Two levels, as the Desktop Entry specification says: first the characters of a quoted
+        // argument, then each backslash again for the string value of the key.
         executable.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$").replace('%', "%%");
+        executable.replace('\\', "\\\\");
         const QByteArray entry = QString("[Desktop Entry]\nType=Application\nName=TextFix\nExec=\"%1\" --background\nIcon=textfix\nTerminal=false\n").arg(executable).toUtf8();
         if (!file.open(QIODevice::WriteOnly) || file.write(entry) != entry.size() || !file.commit()) {
             setStatus(tr("Settings saved, but the login entry could not be written.")); return false;
@@ -117,7 +126,11 @@ void Backend::reload() {
     if (m_busy) return;
     QString error;
     m_config = Config::load(m_directory, &error);
-    if (error != m_loadError) m_loadWarned = false;
+    if (error != m_loadError) {
+        m_loadWarned = false;
+        // The window shows the status. It must not keep the error of a file that is correct now.
+        setStatus(error.isEmpty() ? m_readyStatus : error);
+    }
     m_loadError = error;
     emit settingsChanged();
 }
@@ -129,6 +142,7 @@ void Backend::start(int action, bool clipboardOnly) {
     // the clipboard early and send Ctrl+C into an application that is still pasting.
     if (m_sincePaste.isValid() && m_sincePaste.elapsed() < pasteSettleMs) return;
     flushRestore();
+    settleLateCopy();
     QString error;
     // A config.json with an error does not stop the fix. This request uses the default
     // settings, as on Windows and macOS, and the user gets the message after it.
@@ -155,6 +169,10 @@ void Backend::start(int action, bool clipboardOnly) {
     if (!m_config.value("dryRun").toBool()) {
         const QString provider = m_config.value("provider").toString();
         if (provider != "openrouter" && provider != "payperq") { fail(tr("Choose a supported provider.")); return; }
+        // Before the keyring and the clipboard: with no model the request cannot go out.
+        auto modelConfig = m_config;
+        if (!m_action.value("model").toString().trimmed().isEmpty()) modelConfig.insert("model", m_action.value("model"));
+        if (AiText::resolveModel(modelConfig).isEmpty()) { fail(tr("Choose a model in Settings.")); return; }
         m_key = Config::secret(provider, &error);
         if (m_key.isEmpty()) { fail(error.isEmpty() ? tr("Add your API key in Settings.") : error); return; }
         // The request is sure from here. The handshake runs while the clipboard is read.
@@ -178,18 +196,47 @@ void Backend::start(int action, bool clipboardOnly) {
     m_focus = focus;
     m_saved = m_desktop->snapshot();
     if (!m_saved.valid) { fail(tr("Could not preserve the clipboard. Copy some text first, then try again.")); return; }
-    m_marker = "textfix-probe-" + QUuid::createUuid().toString();
-    if (!m_desktop->setText(m_marker)) { fail(tr("Could not write to the clipboard.")); return; }
-    m_clipboardToken = m_marker;
+    // The token is set before the write: a helper that reports an error can still have put
+    // the marker on the clipboard, and the cleanup must know the marker as its own.
+    m_whole = false;
+    m_confirmations = 0;
+    // Started before the first exit that restores: the cleanup reads this timer.
+    m_copyWait.start();
+    if (!setMarker()) { fail(tr("Could not write to the clipboard.")); return; }
+    // From here the answer to a copy that TextFix sent can arrive at any time.
+    m_capturing = true;
     if (!m_desktop->shortcut(m_focus, "C")) { fail(tr("Could not copy from the focused window.")); return; }
     // Many hosts complete the copy before the helper returns. Record it immediately so
     // cancellation before the first polling tick can still restore the borrowed clipboard.
     bool copied;
     const QString immediate = m_desktop->text(&copied);
     if (copied && immediate != m_marker) m_clipboardToken = immediate;
-    m_whole = false;
-    m_copyWait.start();
+    m_copyWait.restart();
     m_probe.start();
+}
+
+// A value that nothing else puts on the clipboard. While the clipboard has it, the copy that
+// TextFix sent has no answer.
+bool Backend::setMarker() {
+    m_marker = "textfix-probe-" + QUuid::createUuid().toString();
+    m_clipboardToken = m_marker;
+    return m_desktop->setText(m_marker);
+}
+
+// After Select All, an application that was slow can still answer the first copy, with only
+// the selection. The field is fully selected then, so the fix of that text would replace all
+// of it. The text is used only when one more copy gives the same text.
+bool Backend::confirmWhole(const QString &text) {
+    if (m_confirmations > 0 && text == m_candidate) return true;
+    if (m_confirmations == 2) {
+        fail(tr("The application answers the copy too slowly. Nothing was changed. Try again."));
+        return false;
+    }
+    ++m_confirmations;
+    m_candidate = text;
+    if (!setMarker() || !m_desktop->shortcut(m_focus, "C")) { fail(tr("Could not select and copy this field.")); return false; }
+    m_copyWait.restart();
+    return false;
 }
 
 void Backend::probe(bool whole) {
@@ -199,16 +246,17 @@ void Backend::probe(bool whole) {
     const QString text = m_desktop->text(&ok);
     if (ok && text != m_marker) {
         m_clipboardToken = text;
-        // After Select All, an app that was slow can still answer the first copy with only
-        // the selection. Wait one more tick and use what the clipboard has then, or the fixed
-        // selection would replace the whole field.
-        if (whole && !m_settled) { m_settled = true; return; }
+        if (whole && !text.trimmed().isEmpty() && !confirmWhole(text)) return;
         m_probe.stop();
         captured(text);
         return;
     }
-    const int wait = qBound(100, m_config.value(whole ? "copyTimeoutMs" : "selectionProbeMs").toInt(whole ? 900 : 400), 5000);
-    if (m_copyWait.elapsed() < wait) return;
+    if (m_copyWait.elapsed() < copyWaitMs()) return;
+    // The copy that confirms the text got no answer. The text that came first is the answer.
+    if (whole && m_confirmations > 0) { m_probe.stop(); captured(QString(m_candidate)); return; }
+    // A read that fails is not "nothing selected". Select All here could replace a document
+    // in which the user selected a picture.
+    if (!ok) { fail(tr("Could not read clipboard text.")); return; }
     if (whole || !m_action.value("wholeTextWhenNoSelection").toBool(true)) {
         fail(tr("No selected text. Select editable text and try again.")); return;
     }
@@ -216,11 +264,16 @@ void Backend::probe(bool whole) {
     // Set before the copy: if the copy fails, the cleanup must still deselect the field.
     m_whole = true;
     if (!m_desktop->shortcut(m_focus, "C")) { fail(tr("Could not select and copy this field.")); return; }
-    m_settled = false;
     m_copyWait.restart();
 }
 
+int Backend::copyWaitMs() const {
+    return qBound(100, m_config.value(m_whole ? "copyTimeoutMs" : "selectionProbeMs").toInt(m_whole ? 900 : 400), 5000);
+}
+
 void Backend::captured(const QString &text) {
+    m_capturing = false;
+    m_candidate.clear();
     const int limit = qBound(100, m_config.value("maxInputLength").toInt(10000), 100000);
     if (text.trimmed().isEmpty()) { fail(tr("There is no text to fix.")); return; }
     if (text.size() > limit) {
@@ -251,18 +304,22 @@ void Backend::completed(const QString &answer, const QString &error) {
     const QString output = AiText::clean(answer, m_input, m_prompt, &cleanError);
     if (!cleanError.isEmpty()) { fail(cleanError); return; }
     if (output == m_input) { fail(tr("No changes needed. The text is already fine."), Info); return; }
-    bool ok;
-    const auto currentText = m_desktop->text(&ok);
-    if (m_clipboardOnly && (!ok || currentText != m_clipboardToken)) {
-        fail(tr("The clipboard changed during the request. Nothing was overwritten.")); return;
-    }
     if (!m_clipboardOnly && m_desktop->focus().id != m_focus.id) {
         // Keep both the original clipboard and the new text safe. A focus change should never
         // overwrite a clipboard the user copied while the request was in flight.
         fail(tr("Focus changed during the request. Nothing was replaced; try again in the original field.")); return;
     }
+    // Read after the focus check, which takes time: a copy by the user in that time must be seen.
+    bool ok;
+    const auto currentText = m_desktop->text(&ok);
+    if (m_clipboardOnly && (!ok || currentText != m_clipboardToken)) {
+        fail(tr("The clipboard changed during the request. Nothing was overwritten.")); return;
+    }
     ClipboardData restoreTo = m_saved;
-    if (!m_clipboardOnly && (!ok || currentText != m_clipboardToken)) {
+    // Only a read that worked shows a copy by the user. After a read that failed, the snapshot
+    // of the capture is still the best copy of what the user had.
+    // The text of the capture is not one either: the application answered a copy late.
+    if (!m_clipboardOnly && ok && currentText != m_clipboardToken && currentText != m_input) {
         restoreTo = m_desktop->snapshot();
         if (!restoreTo.valid) { fail(tr("The clipboard changed and could not be preserved. Nothing was replaced.")); return; }
     }
@@ -274,25 +331,27 @@ void Backend::completed(const QString &answer, const QString &error) {
     }
     m_busy = false;
     m_whole = false;
-    m_input.clear();
     if (!m_clipboardOnly) m_sincePaste.start();
     if (!m_clipboardOnly && m_config.value("restoreClipboard").toBool(true)) {
         m_pending = restoreTo;
+        m_pastedOver = m_input;
         m_restore.start(qBound(100, m_config.value("clipboardRestoreDelayMs").toInt(300), 5000));
     }
+    m_input.clear();
     m_saved = {};
     setStatus(m_clipboardOnly ? tr("Fixed text is on the clipboard. Paste it when ready.") : tr("Text replaced. Undo in the original app to restore it."));
     // In direct mode the changed text is the feedback, so the progress notification only closes.
     announce(m_status, m_clipboardOnly ? Info : Done);
     const QString model = m_action.value("model").toString().trimmed().isEmpty()
         ? AiText::resolveModel(m_config) : m_action.value("model").toString().trimmed();
-    if (m_ai.fellBackFromZdr() && !m_config.value("dryRun").toBool() && !m_zdrWarned.contains(model)) {
-        m_zdrWarned.insert(model);
-        announce(tr("No zero-retention route for %1. TextFix used a provider that does not keep your text for training.").arg(model), Info);
-    }
+    // There is one notification, and a new one replaces the one before it. The notice that
+    // was not shown stays for the next fix.
     if (!m_loadError.isEmpty() && !m_loadWarned) {
         m_loadWarned = true;
         announce(m_loadError, Error);
+    } else if (m_ai.fellBackFromZdr() && !m_config.value("dryRun").toBool() && !m_zdrWarned.contains(model)) {
+        m_zdrWarned.insert(model);
+        announce(tr("No zero-retention route for %1. TextFix used a provider that does not keep your text for training.").arg(model), Info);
     }
 }
 
@@ -304,19 +363,54 @@ void Backend::collapseSelection() {
 }
 
 void Backend::restoreCapture() {
+    const bool capturing = m_capturing;
+    m_capturing = false;
+    m_candidate.clear();
     if (!m_saved.valid || m_clipboardOnly) return;
     bool ok;
-    if (m_desktop->text(&ok) == m_clipboardToken && ok) m_desktop->write(m_saved);
+    const QString now = m_desktop->text(&ok);
+    // During the capture the clipboard has the marker or the answer to a copy that TextFix
+    // sent, also when the read fails or the answer was not seen yet. After the capture, a
+    // clipboard that changed has a copy by the user, and that copy stays.
+    // The text of the capture is a late answer to a copy of TextFix, not a copy by the user.
+    if (capturing || (ok && (now == m_clipboardToken || (!m_input.isEmpty() && now == m_input)))) {
+        const bool written = m_desktop->write(m_saved);
+        // The application can still answer the copy after this restore, and a helper that
+        // failed can work a moment later. Keep the snapshot for the time that the copy had.
+        if (capturing || !written) {
+            m_late = m_saved;
+            m_lateText = written ? m_desktop->text(&ok) : QString();
+            m_lateKnown = written && ok;
+            if (!written || ok) m_lateGuard.start(int(qBound(qint64(100), copyWaitMs() - m_copyWait.elapsed(), qint64(5000))));
+            else m_late = {};
+        }
+    }
     m_saved = {};
+}
+
+// Runs when the time for a copy that was stopped early is over. If the clipboard changed after
+// the restore, the late answer of the application is there, and the snapshot goes back again.
+void Backend::settleLateCopy() {
+    m_lateGuard.stop();
+    if (!m_late.valid) return;
+    bool ok = false;
+    const bool changed = !m_lateKnown || (m_desktop->text(&ok) != m_lateText && ok);
+    if (changed && !m_desktop->write(m_late)) announce(tr("The clipboard could not be restored."), Error);
+    m_late = {};
+    m_lateText.clear();
 }
 
 void Backend::flushRestore() {
     m_restore.stop();
     if (!m_pending.valid) return;
     bool ok;
-    if (m_desktop->text(&ok) == m_clipboardToken && ok && !m_desktop->write(m_pending))
+    const QString now = m_desktop->text(&ok);
+    // The text of the capture is an answer to the copy of TextFix that came after the paste.
+    // It is not a copy by the user.
+    if (ok && (now == m_clipboardToken || (!m_pastedOver.isEmpty() && now == m_pastedOver)) && !m_desktop->write(m_pending))
         announce(tr("The clipboard could not be restored."), Error);
     m_pending = {};
+    m_pastedOver.clear();
 }
 
 void Backend::cancel() {
@@ -325,21 +419,23 @@ void Backend::cancel() {
     m_probe.stop();
     m_key.clear();
     if (m_busy) {
-        collapseSelection();
+        // The restore comes first: it needs to know that the copy was the one of the whole field.
         restoreCapture();
+        collapseSelection();
         m_busy = false;
         m_input.clear();
         setStatus(tr("Cancelled"));
         announce(m_status, Done);
     }
-    flushRestore();
+    // A restore that waits on its timer stays there. The application can still read the fixed
+    // text for its paste, and a cancel with no request must not give it the old clipboard.
 }
 
 void Backend::fail(const QString &message, Notice kind) {
     m_probe.stop();
     m_ai.cancel();
-    if (m_busy) collapseSelection();
     restoreCapture();
+    if (m_busy) collapseSelection();
     m_key.clear();
     m_input.clear();
     m_busy = false;

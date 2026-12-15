@@ -23,18 +23,21 @@ ApplicationWindow {
     // roundedScale was added after Qt 6.4, which Ubuntu 24.04 still ships.
     function updateCorners() { if (Material.hasOwnProperty("roundedScale")) Material.roundedScale = theme.radius }
     Component.onCompleted: { updateCorners(); load() }
-    Connections { target: theme; function onChanged() { win.updateCorners() } }
+    // The model list is not a binding. Make it again when the language changes.
+    Connections { target: theme; function onChanged() { win.updateCorners(); win.showModels(win.selectedSlug(), custom.text) } }
     Connections { target: backend; function onSettingsChanged() { if (!win.dirty) win.load() } }
     onClosing: function(close) { close.accepted = false; win.hide() }
 
     property bool dirty: false
     property var modelList: []
+    property string listedProvider: ""
     readonly property string providerSlug: provider.currentIndex === 1 ? "payperq" : "openrouter"
     readonly property bool typing: activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit
 
     // Shows the list of the provider and selects the slug. A slug that the list does not have
     // goes to the custom field, so a model typed by hand is not lost.
     function showModels(slug, customSlug) {
+        listedProvider = providerSlug
         modelList = backend.models(providerSlug)
         var labels = []
         var index = -1
@@ -71,7 +74,9 @@ ApplicationWindow {
     // that the user changed in the file.
     function open() { theme.reload(); if (!dirty) { backend.reload(); load() } show(); raise(); requestActivate() }
     function save() {
-        // Start from the saved settings, so that the keys this window does not show stay.
+        // Start from config.json as it is now, so that the keys this window does not show stay,
+        // also when the user changed the file after the window opened.
+        backend.reload()
         var next = JSON.parse(JSON.stringify(backend.settings))
         next.provider = providerSlug
         next.model = selectedSlug()
@@ -92,7 +97,12 @@ ApplicationWindow {
         }
     }
     Shortcut { sequence: "Ctrl+S"; context: Qt.ApplicationShortcut; onActivated: win.save() }
-    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; enabled: !help.visible && !quitDialog.visible; onActivated: win.hide() }
+    // Escape goes to this shortcut before an open list or dialog gets it. While one is open, the
+    // shortcut waits, so Escape closes only the list or the dialog.
+    Shortcut {
+        sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: win.hide()
+        enabled: !help.visible && !quitDialog.visible && !provider.popup.visible && !modelBox.popup.visible && !progress.popup.visible
+    }
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; enabled: !win.typing; onActivated: help.open() }
     Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; enabled: !win.typing; onActivated: quitDialog.open() }
 
@@ -151,8 +161,9 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Accessible.name: qsTr("Provider")
                     // A key belongs to the provider it was typed for. If the field kept it, Save
-                    // would store it for the new provider and send it to that company.
-                    onActivated: { win.showModels(win.selectedSlug(), custom.text); apiKey.clear(); win.dirty = true }
+                    // would store it for the new provider and send it to that company. The same
+                    // provider again changes nothing.
+                    onActivated: if (win.providerSlug !== win.listedProvider) { win.showModels(win.selectedSlug(), custom.text); apiKey.clear(); win.dirty = true }
                 }
                 RowLayout {
                     spacing: 12
@@ -282,9 +293,12 @@ ApplicationWindow {
         id: quitDialog
         title: qsTr("Quit TextFix?")
         anchors.centerIn: parent
+        // A fixed width, as in the dialog above. Without it, a change of the text makes a
+        // binding loop on the width of the dialog.
+        width: Math.min(440, win.width - 40)
         modal: true
         standardButtons: Dialog.Yes | Dialog.No
-        Label { text: win.dirty ? qsTr("Unsaved settings will be discarded.") : qsTr("Desktop shortcuts will restart TextFix when needed.") }
+        Label { width: parent.width; wrapMode: Text.WordWrap; text: win.dirty ? qsTr("Unsaved settings will be discarded.") : qsTr("Desktop shortcuts will restart TextFix when needed.") }
         onAccepted: Qt.quit()
     }
 }

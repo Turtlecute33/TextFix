@@ -52,7 +52,9 @@ startup and shortcut options are specific to Linux.
 | `copyTimeoutMs` | `900` | Time for the whole-field copy. |
 
 A `config.json` with an error does not stop TextFix: it uses the default settings and tells
-you. The next save keeps the old file as `config.json.bad`.
+you. The next save keeps the old file as `config.json.bad`. A value of the wrong type (for
+example `"true"` in quotes) or an `actions` entry that is not a list is such an error: the
+default is used for that value only.
 
 ## Desktop shortcuts
 
@@ -114,8 +116,16 @@ keyboard daemon or `/dev/uinput` access is needed. Keep TextFix in the same desk
 session as the target app.
 
 With a selection, only that text is replaced. Otherwise Ctrl+A/C copies the whole
-field when enabled. If nothing is pasted after that (an error, or no change), TextFix
-sends the Right arrow so that the field does not stay fully selected.
+field when enabled. TextFix copies the field one more time and uses the text only when the
+two copies are the same: a slow application can answer the first copy late, with only the
+selection. If nothing is pasted after that (an error, a cancel, or no change), TextFix
+sends the Right arrow so that the field does not stay fully selected. On Hyprland the key
+goes to the window by its address, also after you moved to a different window. X11 cannot
+do that.
+
+A copy that has no text (a picture, a file) is not a reason to select the whole field:
+TextFix stops there. A fix that fails or that you cancel puts your clipboard back, also
+when the application answers the copy late.
 
 **Terminal windows are refused**, as on Windows and macOS. A paste into a shell, or into
 an editor in command mode, can run what the model wrote. TextFix knows the common

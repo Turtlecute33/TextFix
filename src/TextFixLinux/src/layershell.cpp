@@ -211,7 +211,9 @@ struct LayerShellPill::State {
         if (surface) wl_surface_destroy(surface);
         surface = nullptr;
         configured = false;
-        for (Buffer &buffer : buffers) buffer.busy = false;
+        // The next surface gets new buffers. A late release of an old buffer then cannot mark a
+        // buffer free while the compositor uses it, and the memory goes back while the pill is hidden.
+        releaseBuffers();
     }
 
     void draw() {

@@ -22,7 +22,10 @@
 #include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QThread>
 #include <csignal>
+#include <cstdio>
+#include <fcntl.h>
 #include <memory>
 #include <unistd.h>
 
@@ -115,6 +118,8 @@ int main(int argc, char *argv[]) {
             if (json) QTextStream(stdout) << QJsonDocument(QJsonObject{{"ok", error.isEmpty()}, {"text", text}, {"error", error}}).toJson(QJsonDocument::Compact) << '\n';
             else if (error.isEmpty()) QTextStream(stdout) << text;
             if (!error.isEmpty()) QTextStream(stderr) << error << '\n';
+            // A full disk or a closed pipe: the caller must not read a cut text as a result.
+            if (fflush(stdout) != 0 || ferror(stdout)) return 1;
             return error.isEmpty() ? 0 : 1;
         };
         QString error;
@@ -124,17 +129,19 @@ int main(int argc, char *argv[]) {
         if (!input.open(stdin, QIODevice::ReadOnly)) return finish({}, QObject::tr("Could not read stdin."));
         const QByteArray bytes = input.read(400001);
         const QString text = QString::fromUtf8(bytes);
-        if (bytes.size() > 400000 || text.trimmed().isEmpty() || text.size() > qBound(1, config.value("maxInputLength").toInt(10000), 100000))
+        // The same limits and the same rules as the agent.
+        if (bytes.size() > 400000 || text.trimmed().isEmpty() || text.size() > qBound(100, config.value("maxInputLength").toInt(10000), 100000))
             return finish({}, QObject::tr("The input was empty or too long."));
         const auto action = config.value("actions").toArray().at(arguments.contains("--rewrite") ? 1 : 0).toObject();
+        if (!action.value("enabled").toBool()) return finish({}, QObject::tr("This action is disabled in config.json."));
         const QString prompt = action.value("prompt").toString();
         if (config.value("dryRun").toBool()) return finish(text.toUpper(), {});
         const QString provider = config.value("provider").toString();
         if (provider != "openrouter" && provider != "payperq") return finish({}, QObject::tr("Choose a supported provider."));
+        if (!action.value("model").toString().trimmed().isEmpty()) config.insert("model", action.value("model"));
+        if (AiText::resolveModel(config).isEmpty()) return finish({}, QObject::tr("Choose a model in Settings."));
         const QString key = Config::secret(provider, &error);
         if (key.isEmpty()) return finish({}, error.isEmpty() ? QObject::tr("No API key available.") : error);
-        if (!action.value("model").toString().trimmed().isEmpty()) config.insert("model", action.value("model"));
-        if (AiText::body(text, prompt, config).value("model").toString().trimmed().isEmpty()) return finish({}, QObject::tr("Choose a model in Settings."));
         AiClient ai;
         QObject::connect(&ai, &AiClient::finished, &app, [&](const QString &answer, const QString &failure) {
             QString error = failure;
@@ -148,7 +155,10 @@ int main(int argc, char *argv[]) {
 
     QLockFile lock(socketName + ".lock");
     if (!lock.tryLock(0)) {
-        const Sent sent = forward();
+        // The agent that has the lock can be a moment away from its socket. Wait for it a
+        // short time, or a command that comes while the agent starts is lost.
+        Sent sent = forward();
+        for (int i = 0; i < 20 && sent == Sent::No; ++i) { QThread::msleep(50); sent = forward(); }
         if (sent == Sent::Yes) return 0;
         QTextStream(stderr) << (sent == Sent::Unanswered ? busy : "TextFix is starting or its session socket is unavailable. Try again.\n");
         return 1;
@@ -195,8 +205,11 @@ int main(int argc, char *argv[]) {
         QMetaObject::invokeMethod(engine->rootObjects().first(), "open");
     };
     QObject::connect(&tray, &Tray::openSettings, &app, openSettings);
+    bool quitting = false;
     auto dispatch = [&](const QString &request) {
-        if (request == "quit") { backend.cancel(); app.quit(); }
+        // A command that waited in the queue behind "quit" must not start a fix.
+        if (quitting) return;
+        if (request == "quit") { quitting = true; backend.cancel(); app.quit(); }
         else if (request == "cancel") backend.cancel();
         else if (request == "settings") openSettings();
         else if (request == "fix" || request == "rewrite" || request == "clipboard" || request == "clipboard --rewrite") {
@@ -227,6 +240,8 @@ int main(int argc, char *argv[]) {
     // marker or the fixed text, and a restore that waits on its timer is lost. The handler only
     // writes one byte; the event loop reads it and quits in the usual way.
     if (::pipe(quitPipe) == 0) {
+        // A handler that waits on a full pipe would stop the agent. One byte is sufficient.
+        ::fcntl(quitPipe[1], F_SETFL, ::fcntl(quitPipe[1], F_GETFL) | O_NONBLOCK);
         auto *notifier = new QSocketNotifier(quitPipe[0], QSocketNotifier::Read, &app);
         QObject::connect(notifier, &QSocketNotifier::activated, &app, [&] {
             char byte;

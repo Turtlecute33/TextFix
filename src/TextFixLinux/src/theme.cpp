@@ -12,9 +12,17 @@
 #include <QStandardPaths>
 #include <QStyleHints>
 
+namespace {
+// The XDG rules: an empty or relative XDG_STATE_HOME is not set.
+QString stateHome() {
+    const QString path = qEnvironmentVariable("XDG_STATE_HOME");
+    return QDir::isAbsolutePath(path) ? path : QDir::homePath() + "/.local/state";
+}
+}
+
 Theme::Theme(const QString &current, const QString &languageFile, QObject *parent)
     : QObject(parent),
-      m_current(current.isEmpty() ? qEnvironmentVariable("XDG_STATE_HOME", QDir::homePath() + "/.local/state") + "/omarchy/current" : current),
+      m_current(current.isEmpty() ? stateHome() + "/omarchy/current" : current),
       m_languageFile(languageFile.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omarchy/language" : languageFile) {
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &Theme::reload);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &Theme::reload);
@@ -62,10 +70,15 @@ void Theme::reload() {
         if (result.ok) m_radius = qBound(0, QJsonDocument::fromJson(result.output).object().value("int").toInt(), 30);
     }
     QFile language(m_languageFile);
-    // Without the Omarchy language file, use the language of the system.
+    // Without a usable Omarchy language file, use the language of the system. A BCP 47 tag can
+    // have more parts, for example es-419 or zh-Hant-TW.
+    const QRegularExpression tag("^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$");
     QString code = QLocale::system().bcp47Name();
-    if (language.open(QIODevice::ReadOnly)) code = QString::fromUtf8(language.readAll()).trimmed();
-    if (!QRegularExpression("^[a-z]{2,3}(-[A-Za-z]{2,4})?$").match(code).hasMatch()) code = "en";
+    if (language.open(QIODevice::ReadOnly)) {
+        const QString chosen = QString::fromUtf8(language.readAll()).trimmed();
+        if (tag.match(chosen).hasMatch()) code = chosen;
+    }
+    if (!tag.match(code).hasMatch()) code = "en";
     m_language = code;
     m_catalog.strings = {};
     QStringList codes{"en", code.section('-', 0, 0), code};

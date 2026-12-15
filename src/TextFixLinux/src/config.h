@@ -17,6 +17,8 @@ QString rewritePrompt();
 // The Fix prompts of earlier releases. A saved prompt that is equal to one of them was not
 // edited, so it moves to the current prompt.
 QStringList legacyFixPrompts();
+// The Rewrite prompt before it had a fence. It moves to the current prompt in the same way.
+QString legacyRewritePrompt();
 // The same model list as the Windows and macOS agents: slug, label.
 QVariantList models(const QString &provider);
 bool validModelSlug(const QString &slug);

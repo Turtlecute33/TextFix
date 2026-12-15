@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "aiclient.h"
-#include <QDateTime>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -21,10 +21,18 @@ const qsizetype maxResponseBytes = 1000000;
 const qint64 routeFactLifeMs = 30 * 60 * 1000;
 QHash<QString, qint64> zdrUnavailable, reasoningRejected;
 
+// A clock that does not go back, as in the other agents: a change of the system time must not
+// make a fact stay longer than its 30 minutes.
+qint64 monotonicMs() {
+    static QElapsedTimer clock;
+    if (!clock.isValid()) clock.start();
+    return clock.elapsed();
+}
+
 bool known(QHash<QString, qint64> &facts, const QString &key) {
     const auto it = facts.constFind(key);
     if (it == facts.constEnd()) return false;
-    if (QDateTime::currentMSecsSinceEpoch() - it.value() < routeFactLifeMs) return true;
+    if (monotonicMs() - it.value() < routeFactLifeMs) return true;
     facts.remove(key);
     return false;
 }
@@ -162,8 +170,18 @@ QString AiText::parse(const QByteArray &data, QString *error, int *status) {
 }
 
 QString AiText::clean(const QString &answer, const QString &original, const QString &prompt, QString *error) {
-    QString result = answer.trimmed();
-    const auto match = QRegularExpression("^<([A-Za-z][A-Za-z0-9-]*)>([\\s\\S]*)</\\1>$").match(result);
+    // The marks that cannot be seen go out first, as in the other agents. One of them at an
+    // edge (a byte order mark, a zero width space) would hide the fence, and the tags would
+    // then be pasted.
+    QString result;
+    for (QChar c : answer) {
+        const auto u = c.unicode();
+        if (u == 9 || u == 10 || u == 13 || (u >= 32 && !(u >= 0x7f && u <= 0x9f) && u != 0x200b &&
+            !(u >= 0x202a && u <= 0x202e) && !(u >= 0x2066 && u <= 0x2069) && u != 0xfeff)) result += c;
+    }
+    result = result.trimmed();
+    const auto match = QRegularExpression("^<([A-Za-z][A-Za-z0-9-]*)>([\\s\\S]*)</\\1>$",
+                                          QRegularExpression::CaseInsensitiveOption).match(result);
     if (match.hasMatch()) {
         QString tag = match.captured(1);
         const QString templated = tag.section('-', 0, -2) + "-{nonce}";
@@ -173,13 +191,7 @@ QString AiText::clean(const QString &answer, const QString &original, const QStr
             || (nonce && prompt.contains("<" + templated + ">", Qt::CaseInsensitive)))
             result = match.captured(2).trimmed();
     }
-    QString safe;
-    for (QChar c : result) {
-        const auto u = c.unicode();
-        if (u == 9 || u == 10 || u == 13 || (u >= 32 && !(u >= 0x7f && u <= 0x9f) && u != 0x200b &&
-            !(u >= 0x202a && u <= 0x202e) && !(u >= 0x2066 && u <= 0x2069) && u != 0xfeff)) safe += c;
-    }
-    safe = safe.trimmed();
+    const QString safe = result;
     if (safe.isEmpty() || safe.size() > qMax(qsizetype(10000), original.size() * 2)) {
         *error = QObject::tr("The answer was empty or too long. Nothing was replaced."); return {};
     }
@@ -212,6 +224,11 @@ void AiClient::prewarm(const QString &provider) {
     auto ssl = QSslConfiguration::defaultConfiguration();
     ssl.setAllowedNextProtocols({QSslConfiguration::ALPNProtocolHTTP2, QSslConfiguration::NextProtocolHttp1_1});
     m_network.connectToHostEncrypted(host, 443, ssl);
+    // Qt makes a reply for the connection and keeps it until the manager goes away: one more
+    // for each fix, for as long as the agent runs.
+    for (auto *reply : m_network.findChildren<QNetworkReply *>(QString(), Qt::FindDirectChildrenOnly))
+        if (reply->url().scheme().startsWith("preconnect"))
+            connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater, Qt::UniqueConnection);
 }
 
 void AiClient::start(const QString &text, const QString &prompt, const QJsonObject &config, const QString &key) {
@@ -306,7 +323,7 @@ void AiClient::handle(QNetworkReply *reply) {
         // No zero-retention route. Ask one time more without it. That request still refuses
         // each provider that keeps the text for training (see AiText::body).
         if (AiText::zdrVerdictCacheable(status, response))
-            zdrUnavailable.insert(m_routeKey, QDateTime::currentMSecsSinceEpoch());
+            zdrUnavailable.insert(m_routeKey, monotonicMs());
         m_zdr = false;
         m_fellBack = true;
         m_attempt = 0;
@@ -320,7 +337,7 @@ void AiClient::handle(QNetworkReply *reply) {
         return;
     }
     if (m_reasoningOff && AiText::reasoningControlRejected(status, response)) {
-        reasoningRejected.insert(m_routeKey, QDateTime::currentMSecsSinceEpoch());
+        reasoningRejected.insert(m_routeKey, monotonicMs());
         m_reasoningOff = false;
         m_attempt = 0;
         attempt();

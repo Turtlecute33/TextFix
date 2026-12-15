@@ -57,6 +57,10 @@ private:
     void fail(const QString &message, Notice kind = Error);
     void announce(const QString &message, Notice kind);
     void restoreCapture();
+    void settleLateCopy();
+    bool setMarker();
+    bool confirmWhole(const QString &text);
+    int copyWaitMs() const;
     void collapseSelection();
     void setStatus(const QString &message);
     bool animate() const;
@@ -64,13 +68,16 @@ private:
     QString m_directory, m_status, m_loadError, m_readyStatus;
     QJsonObject m_config, m_action;
     AiClient m_ai;
-    QTimer m_probe, m_restore;
+    QTimer m_probe, m_restore, m_lateGuard;
     QElapsedTimer m_copyWait, m_sincePaste;
     Focus m_focus;
-    ClipboardData m_saved, m_pending;
-    QString m_marker, m_clipboardToken, m_input, m_prompt, m_key;
+    ClipboardData m_saved, m_pending, m_late;
+    QString m_marker, m_clipboardToken, m_input, m_prompt, m_key, m_candidate, m_lateText, m_pastedOver;
     QSet<QString> m_zdrWarned;
     bool m_animation = false;
-    bool m_busy = false, m_clipboardOnly = false, m_whole = false, m_settled = false, m_loadWarned = false;
+    bool m_busy = false, m_clipboardOnly = false, m_whole = false, m_loadWarned = false;
+    // True from the first copy that TextFix sends until the text of the capture is known.
+    bool m_capturing = false, m_lateKnown = false;
+    int m_confirmations = 0;
     quint64 m_generation = 0;
 };

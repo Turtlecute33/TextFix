@@ -33,7 +33,7 @@ public:
         m_timeline = {};
         m_timeline.shownAt = time;
         m_timeline.reduced = reduced;
-        if (!isVisible()) place();
+        place();
         step();
         show();
     }
