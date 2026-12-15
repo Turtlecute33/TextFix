@@ -122,9 +122,10 @@ enum ModelCatalog {
     /// and a blank custom slug resolves to nothing at all rather than to a silent fallback the
     /// user never chose.
     static func resolve(_ selectedSlug: String, _ customSlug: String) -> String? {
-        if selectedSlug != ModelCatalog.customSlug {
-            let trimmed = selectedSlug.trimmingCharacters(in: .whitespaces)
-            return trimmed.isEmpty ? nil : trimmed
+        // Trimmed before the compare, as on Windows, so " custom " still means the custom slug.
+        let selected = selectedSlug.trimmingCharacters(in: .whitespaces)
+        if selected != ModelCatalog.customSlug {
+            return selected.isEmpty ? nil : selected
         }
         let trimmed = customSlug.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? nil : trimmed

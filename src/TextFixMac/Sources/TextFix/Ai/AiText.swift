@@ -120,7 +120,9 @@ enum AiText {
     /// literal name, or a name that the {nonce} expanded into - and only when a matching pair sits
     /// at both ends, so text that legitimately starts and ends with markup survives untouched.
     static func unwrap(_ raw: String, prompt: String) -> String {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Sanitize, not only trim: an invisible mark at an edge (a byte order mark, a zero width
+        // space) would hide the fence, and the tags would then be pasted.
+        let text = sanitize(raw)
         guard text.count >= 7, text.first == "<" else { return raw }
         guard let close = text.firstIndex(of: ">") else { return raw }
         // Digits and hyphens are allowed after the first letter so a nonce-named fence
@@ -232,32 +234,33 @@ enum AiErrors {
 final class RouteFacts {
     static let shared = RouteFacts()
 
-    private let ttl: TimeInterval = 30 * 60
+    // A monotonic clock: if the system clock goes back, a fact must not stay longer than 30 minutes.
+    private let ttl: Duration = .seconds(30 * 60)
     private let lock = NSLock()
-    private var zdrUnavailableSince: [String: Date] = [:]
-    private var reasoningRejectedSince: [String: Date] = [:]
+    private var zdrUnavailableSince: [String: ContinuousClock.Instant] = [:]
+    private var reasoningRejectedSince: [String: ContinuousClock.Instant] = [:]
 
     func markZdrUnavailable(_ model: String) {
-        lock.locked { zdrUnavailableSince[model] = Date() }
+        lock.locked { zdrUnavailableSince[model] = .now }
     }
 
     func isZdrKnownUnavailable(_ model: String) -> Bool {
         lock.locked {
             guard let since = zdrUnavailableSince[model] else { return false }
-            if Date().timeIntervalSince(since) < ttl { return true }
+            if since.duration(to: .now) < ttl { return true }
             zdrUnavailableSince.removeValue(forKey: model)
             return false
         }
     }
 
     func markReasoningControlRejected(_ model: String) {
-        lock.locked { reasoningRejectedSince[model] = Date() }
+        lock.locked { reasoningRejectedSince[model] = .now }
     }
 
     func isReasoningControlKnownRejected(_ model: String) -> Bool {
         lock.locked {
             guard let since = reasoningRejectedSince[model] else { return false }
-            if Date().timeIntervalSince(since) < ttl { return true }
+            if since.duration(to: .now) < ttl { return true }
             reasoningRejectedSince.removeValue(forKey: model)
             return false
         }

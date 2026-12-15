@@ -170,12 +170,14 @@ final class FixActionConfig: Codable {
     /// file safe to edit and safe to carry forward across versions.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = (try? c.decode(String.self, forKey: .name)) ?? "Fix"
-        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
-        hotkey = (try? c.decode(String.self, forKey: .hotkey)) ?? ""
-        prompt = (try? c.decode(String.self, forKey: .prompt)) ?? Defaults.fixPrompt
-        model = (try? c.decode(String.self, forKey: .model)) ?? ""
-        wholeTextWhenNoSelection = (try? c.decode(Bool.self, forKey: .wholeTextWhenNoSelection)) ?? true
+        name = c.value(.name, "Fix", decoder)
+        enabled = c.value(.enabled, true, decoder)
+        hotkey = c.value(.hotkey, "", decoder)
+        // Empty when it is not there: normalize() then gives the action the prompt of its
+        // position, so a second action without one gets the Rewrite prompt, not the Fix prompt.
+        prompt = c.value(.prompt, "", decoder)
+        model = c.value(.model, "", decoder)
+        wholeTextWhenNoSelection = c.value(.wholeTextWhenNoSelection, true, decoder)
     }
 
     func copy() -> FixActionConfig {
@@ -273,15 +275,9 @@ final class AppConfig: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        func string(_ key: CodingKeys, _ fallback: String) -> String {
-            (try? c.decode(String.self, forKey: key)) ?? fallback
-        }
-        func bool(_ key: CodingKeys, _ fallback: Bool) -> Bool {
-            (try? c.decode(Bool.self, forKey: key)) ?? fallback
-        }
-        func int(_ key: CodingKeys, _ fallback: Int) -> Int {
-            (try? c.decode(Int.self, forKey: key)) ?? fallback
-        }
+        func string(_ key: CodingKeys, _ fallback: String) -> String { c.value(key, fallback, decoder) }
+        func bool(_ key: CodingKeys, _ fallback: Bool) -> Bool { c.value(key, fallback, decoder) }
+        func int(_ key: CodingKeys, _ fallback: Int) -> Int { c.value(key, fallback, decoder) }
         provider = string(.provider, Defaults.provider)
         model = string(.model, Defaults.model)
         customModel = string(.customModel, "")
@@ -381,8 +377,19 @@ final class AppConfig: Codable {
         }
         do {
             let data = try Data(contentsOf: fileURL)
-            let parsed = try JSONDecoder().decode(AppConfig.self, from: data)
+            let unreadable = UnreadableKeys()
+            let decoder = JSONDecoder()
+            decoder.userInfo[UnreadableKeys.userInfoKey] = unreadable
+            let parsed = try decoder.decode(AppConfig.self, from: data)
             parsed.normalize()
+            if !unreadable.names.isEmpty {
+                // Key names only. A value can be a prompt, which is the user's text.
+                let names = unreadable.names.joined(separator: ", ")
+                Log.warn("config.json has values of the wrong type (\(names)); using their defaults for this session")
+                // As for an unreadable actions list: the user is told, and the next save keeps
+                // config.json.bad.
+                parsed.loadFailed = true
+            }
             return parsed
         } catch {
             // Deliberately does not overwrite the file: a hand-edit with one bad comma should not
@@ -409,12 +416,14 @@ final class AppConfig: Codable {
                 try FileManager.default.copyItem(at: AppConfig.fileURL, to: kept)
                 Log.info("Kept the unreadable config.json as config.json.bad")
             }
-            loadFailed = false
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             // `.atomic` is write-then-replace, so a crash mid-write cannot leave a truncated
             // config behind.
             try encoder.encode(self).write(to: AppConfig.fileURL, options: .atomic)
+            // Only now: until the write is done, the file on disk is still the unreadable one, and
+            // the next save must keep it.
+            loadFailed = false
             return true
         } catch {
             Log.warn("Could not save config.json: \(type(of: error))")
@@ -425,7 +434,10 @@ final class AppConfig: Codable {
     /// Clamps hand-edited values into ranges the rest of the app can rely on.
     func normalize() {
         if provider.trimmingCharacters(in: .whitespaces).isEmpty { provider = Defaults.provider }
-        if model.trimmingCharacters(in: .whitespaces).isEmpty { model = Defaults.model }
+        // Trimmed so the settings window finds the slug in its list. If not, Save writes the first
+        // entry of the list over it.
+        model = model.trimmingCharacters(in: .whitespaces)
+        if model.isEmpty { model = Defaults.model }
         indicator = IndicatorStyle.parse(indicator).rawValue
         replaceMode = ReplaceMode.parse(replaceMode).rawValue
         maxInputLength = min(max(maxInputLength, 100), 100_000)
@@ -494,5 +506,24 @@ final class AppConfig: Codable {
         clone.dryRun = dryRun
         clone.actions = actions.map { $0.copy() }
         return clone
+    }
+}
+
+/// The names of config.json keys that are there but have the wrong type. A wrong type is the usual
+/// hand-edit mistake (`"dryRun": "true"`), and a setting that is ignored with no message is worse
+/// than a warning. On Windows the same mistake makes the whole file unreadable.
+final class UnreadableKeys {
+    static let userInfoKey = CodingUserInfoKey(rawValue: "TextFix.unreadableKeys")!
+    var names: [String] = []
+}
+
+extension KeyedDecodingContainer {
+    /// The value of `key`, or `fallback` when the key is not there or has the wrong type. A key
+    /// with the wrong type is added to the decoder's UnreadableKeys.
+    func value<T: Decodable>(_ key: Key, _ fallback: T, _ decoder: Decoder) -> T {
+        guard contains(key) else { return fallback }
+        if let value = try? decode(T.self, forKey: key) { return value }
+        (decoder.userInfo[UnreadableKeys.userInfoKey] as? UnreadableKeys)?.names.append(key.stringValue)
+        return fallback
     }
 }

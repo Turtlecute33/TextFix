@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hotkeys = HotkeyManager()
     private var settings: SettingsWindowController?
     private var paused = false
+    /// True while a hotkey field of the settings window records. The hotkeys stay released then.
+    private var recording = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         config = AppConfig.load()
@@ -132,7 +134,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func registerHotkeys() {
         hotkeys.unregisterAll()
-        guard !paused else { return }
+        // Not while a hotkey field records: "Pause hotkeys" turned off in the menu must not give
+        // the hotkeys back before the field has the combination.
+        guard !paused, !recording else { return }
 
         var bindings: [(index: Int, binding: HotkeyBinding)] = []
         for (index, action) in config.actions.enumerated() where action.enabled {
@@ -181,10 +185,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the hotkeys dead with nothing to say why.
         settings = SettingsWindowController(config: config, onRecording: { [weak self] recording in
             guard let self else { return }
-            if recording { self.hotkeys.unregisterAll() } else { self.registerHotkeys() }
+            self.recording = recording
+            self.registerHotkeys()
         }) { [weak self] saved in
             guard let self else { return }
             self.settings = nil
+            self.recording = false
             if let saved {
                 saved.normalize()
                 self.config = saved

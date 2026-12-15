@@ -59,6 +59,8 @@ enum PasteboardBridge {
 
     static var hasContent: Bool { !(NSPasteboard.general.pasteboardItems?.isEmpty ?? true) }
 
+    static var holdsText: Bool { NSPasteboard.general.types?.contains(.string) ?? false }
+
     /// Clears the pasteboard for a write that stays on this Mac. Everything TextFix writes - a
     /// probe marker, a one-paste buffer, the user's own content put back - has no business being
     /// offered to Universal Clipboard on their other devices.
@@ -163,12 +165,12 @@ enum PasteboardBridge {
         NSPasteboard.general.clearContents()
     }
 
-    /// True when a copy replaced the probe marker with content that has no text, such as a picture
-    /// or a file. Reads only the list of types, so no promise is rendered.
+    /// True when a copy replaced the probe marker with content that has no text: a picture, a
+    /// file, or a format that TextFix does not read. Reads only the list of types, so no promise
+    /// is rendered. A pasteboard that the app only cleared has no types, and is not a copy.
     static func holdsCopyWithoutText(baseline: Int) -> Bool {
-        guard changeCount != baseline, let types = NSPasteboard.general.types,
-              !types.contains(.string) else { return false }
-        return types.contains { [.png, .tiff, .pdf, .rtfd, .fileURL].contains($0) }
+        guard changeCount != baseline, let types = NSPasteboard.general.types else { return false }
+        return !types.isEmpty && !types.contains(.string)
     }
 
     /// A value nothing else will ever put on the pasteboard. Written before a probing Cmd+C so that

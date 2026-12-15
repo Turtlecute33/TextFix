@@ -30,6 +30,8 @@ final class TextCapture {
     let fullRange: CFRange?
     /// The pasteboard as it was before the capture borrowed it. Nil on the Accessibility path,
     /// which borrows nothing: there the snapshot is taken just before a paste, if one happens.
+    /// On the pasteboard path it is always taken: a capture that ends with no paste puts it
+    /// back, also when the user turned off the restore after a paste.
     let saved: PasteboardSnapshot?
     /// Quartz screen coordinates (origin top-left), or nil when the host publishes no caret.
     let caretRect: CGRect?
@@ -66,7 +68,6 @@ enum ReplaceOutcome {
 struct CaptureOptions {
     let allowSelectAll: Bool
     let skipPasswordFields: Bool
-    let takeSnapshot: Bool
     let useAccessibilityRead: Bool
     let selectionProbeMs: Int
     let copyTimeoutMs: Int
@@ -109,6 +110,20 @@ enum TextTarget {
 
     static var isTrusted: Bool { AXIsProcessTrusted() }
 
+    /// A capture that failed after it sent a copy. The app can still answer that copy, after
+    /// the cleanup put the pasteboard back. The caller looks one more time later (see
+    /// FixService.settleLateCopy).
+    private static var lateCopy: (saved: PasteboardSnapshot, count: Int)?
+
+    static func takeLateCopy() -> (saved: PasteboardSnapshot, count: Int)? {
+        defer { lateCopy = nil }
+        return lateCopy
+    }
+
+    /// `changeCount` just after the text of the last paste went onto the pasteboard, before the
+    /// keys. A copy that the user makes while the keys go out then shows as a change.
+    private(set) static var lastPasteCount = 0
+
     // ---- capture ----
 
     /// - Parameter onTargetResolved: called once the focused element is known and has passed the
@@ -118,6 +133,7 @@ enum TextTarget {
     static func capture(
         options: CaptureOptions, onTargetResolved: (CGRect?) -> Void
     ) -> CaptureResult {
+        lateCopy = nil
         guard let frontmost = NSWorkspace.shared.frontmostApplication else {
             return .failed("No app has focus.")
         }
@@ -140,6 +156,16 @@ enum TextTarget {
         }
 
         let element = focusedElement()
+        // The focus can be in a window of an app that is not the frontmost one: a drop-down
+        // terminal is the usual case. The keys go to the focus, so the rule applies to that app.
+        if let element {
+            var owner: pid_t = 0
+            if AXUIElementGetPid(element, &owner) == .success, owner != pid,
+               let bundle = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier,
+               terminalBundles.contains(bundle) {
+                return .failed("TextFix does not work in terminal windows.")
+            }
+        }
         if options.skipPasswordFields, let element, isSecureField(element) {
             return .failed("That looks like a password field, so nothing was sent.")
         }
@@ -154,16 +180,50 @@ enum TextTarget {
         // Fast path: ask the element directly. It borrows nothing, so it snapshots nothing: the
         // replace takes its own snapshot just before it pastes, which also means a copy the user
         // makes while the request is out is what they get back.
-        if options.useAccessibilityRead, let element,
-           let capture = captureViaAccessibility(
-               element: element, pid: pid, options: options, selectedRange: selectedRange, caret: caret) {
-            return .captured(capture)
+        if options.useAccessibilityRead, let element {
+            switch captureViaAccessibility(
+                element: element, pid: pid, options: options, selectedRange: selectedRange, caret: caret) {
+            case .captured(let capture): return .captured(capture)
+            case .refused(let message): return .failed(message)
+            case .unavailable: break
+            }
+        }
+
+        // The Accessibility reads above can take long in an app that is busy. The copy goes to
+        // the focus, so the focus must still be where the checks were made.
+        guard stillFocused(pid: pid, element: element) else {
+            return .failed("Focus changed before TextFix could read the text.")
         }
 
         // Taken before the probe overwrites the pasteboard. This path cannot work without
         // borrowing it.
-        let saved = options.takeSnapshot ? PasteboardBridge.snapshot() : nil
+        let saved = PasteboardBridge.snapshot()
         return capturePasteboard(element: element, pid: pid, options: options, saved: saved, caret: caret)
+    }
+
+    /// Removes the selection that Cmd+A made, after a capture that ends with no paste. With all
+    /// the text still selected, the next key that the user types would replace it.
+    static func collapseSelection(pid: pid_t, element: AXUIElement?) {
+        if stillFocused(pid: pid, element: element) {
+            Keystrokes.collapseSelection()
+        } else if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            // The app went to the background with its field fully selected. The field must be
+            // safe when the user comes back. Accessibility can move the caret with no key; an
+            // app that does not support that gets the key, sent to it only.
+            if let element, let length = Ax.int(element, kAXNumberOfCharactersAttribute),
+               Ax.setRange(element, kAXSelectedTextRangeAttribute, CFRange(location: length, length: 0)) {
+                return
+            }
+            Keystrokes.collapseSelection(inBackground: pid)
+        }
+    }
+
+    private enum AccessibilityRead {
+        case captured(TextCapture)
+        /// The element answered, and the answer is a reason to stop.
+        case refused(String)
+        /// The element gave nothing usable. The pasteboard probe is the next step.
+        case unavailable
     }
 
     /// True when the app and the element of a capture still have the focus. Keys that TextFix
@@ -184,55 +244,57 @@ enum TextTarget {
 
     private static func captureViaAccessibility(
         element: AXUIElement, pid: pid_t, options: CaptureOptions, selectedRange: CFRange?, caret: CGRect?
-    ) -> TextCapture? {
+    ) -> AccessibilityRead {
         // An element that answers neither of these is not a text control we can work with, and
         // falling through to the pasteboard probe is the right answer for it.
         let selected = Ax.string(element, kAXSelectedTextAttribute)
 
-        if let selected, !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let selected, !selected.isEmpty {
+            // Spaces or a line break are a selection too. The whole field must not be taken
+            // in its place: the fix would replace all of it.
+            guard !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .refused("The selection has no text.")
+            }
             Log.debug("AX read: \(selected.count) selected characters")
-            return TextCapture(
+            return .captured(TextCapture(
                 text: selected, mode: .selection, source: .accessibility, element: element,
                 appPid: pid, fullRange: selectedRange, saved: nil,
-                caretRect: caret)
+                caretRect: caret))
         }
 
-        guard options.allowSelectAll else { return nil }
+        guard options.allowSelectAll else { return .unavailable }
 
         guard let whole = Ax.string(element, kAXValueAttribute),
               !whole.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
+            return .unavailable
         }
         let length = Ax.int(element, kAXNumberOfCharactersAttribute) ?? whole.utf16.count
         Log.debug("AX read: whole field, \(whole.count) characters")
-        return TextCapture(
+        return .captured(TextCapture(
             text: whole, mode: .wholeText, source: .accessibility, element: element,
             appPid: pid, fullRange: CFRange(location: 0, length: length), saved: nil,
-            caretRect: caret)
+            caretRect: caret))
     }
 
     private static func capturePasteboard(
-        element: AXUIElement?, pid: pid_t, options: CaptureOptions, saved: PasteboardSnapshot?, caret: CGRect?
+        element: AXUIElement?, pid: pid_t, options: CaptureOptions, saved: PasteboardSnapshot, caret: CGRect?
     ) -> CaptureResult {
-        var probeMarker: String?
+        // True after a copy went out. The app can answer it at any time after that.
+        var copySent = false
         // True after Cmd+A went out. A failure after that must not leave the field selected.
         var selectedAll = false
         // True when the focus moved before Cmd+A could go out.
         var focusLost = false
+        // True when each copy of the whole field gave a different text.
+        var unsettled = false
 
         // Every failure below happens after the pasteboard has been overwritten with a probe
         // marker, so failing has to put the user's pasteboard back. Nothing else in the pipeline
         // knows a capture was in progress, so the cleanup belongs here.
         func cleanup(_ message: String) -> CaptureResult {
-            if selectedAll, stillFocused(pid: pid, element: element) {
-                Keystrokes.collapseSelection()
-            }
-            if let saved {
-                PasteboardBridge.restoreOrClear(saved)
-            } else if let probeMarker,
-                      PasteboardBridge.text(maxUTF16: probeMarker.utf16.count + 1) == probeMarker {
-                PasteboardBridge.clear()
-            }
+            if selectedAll { collapseSelection(pid: pid, element: element) }
+            PasteboardBridge.restoreOrClear(saved)
+            if copySent { lateCopy = (saved, PasteboardBridge.changeCount) }
             return .failed(message)
         }
 
@@ -249,7 +311,6 @@ enum TextTarget {
         Keystrokes.clearSendBlocked()
 
         let marker = PasteboardBridge.newProbeMarker()
-        probeMarker = marker
         guard PasteboardBridge.setText(marker, transient: true, concealed: true) else {
             return cleanup("Could not use the pasteboard.")
         }
@@ -258,6 +319,7 @@ enum TextTarget {
         guard Keystrokes.sendCommandChord("c") else {
             return cleanup("Could not send keys to that app. Check Accessibility permission.")
         }
+        copySent = true
 
         var mode = CaptureMode.selection
         var text = PasteboardBridge.waitForCopy(
@@ -268,7 +330,13 @@ enum TextTarget {
         let probeLength = text?.count
         Log.debug("Selection probe: \(probeLength.map { "\($0) characters" } ?? "nothing selected")")
 
-        if text == nil || text!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let probe = text, probe.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Spaces or a line break are a selection too. Select All must not follow: the fix
+            // would replace the whole field.
+            return cleanup("The selection has no text.")
+        }
+
+        if text == nil {
             if PasteboardBridge.holdsCopyWithoutText(baseline: baseline) {
                 // The copy happened, but it has no text: a picture in a document, a file. That is
                 // a selection, so Select All must not follow - it would end with the whole
@@ -292,29 +360,29 @@ enum TextTarget {
                 selectedAll = true
                 Keystrokes.sleep(ms: settleMs)
 
-                let nextMarker = PasteboardBridge.newProbeMarker()
-                probeMarker = nextMarker
-                guard PasteboardBridge.setText(nextMarker, transient: true, concealed: true) else { return nil }
-                let mark = PasteboardBridge.changeCount
-                guard Keystrokes.sendCommandChord("c", eventDelayMsOverride: chordDelayMs) else { return nil }
-                guard let copied = PasteboardBridge.waitForCopy(
-                    marker: nextMarker, baseline: mark, timeoutMs: options.copyTimeoutMs,
-                    maxUTF16: options.maxUTF16) else { return nil }
                 // A host that was slow can answer the first copy only now, with the selection and
-                // not the field. The field is fully selected at this point, so that text would
-                // replace all of it. Wait a moment and use the answer that comes last.
-                let seen = PasteboardBridge.changeCount
-                Keystrokes.sleep(ms: 50)
-                if PasteboardBridge.changeCount != seen,
-                   let later = PasteboardBridge.text(maxUTF16: options.maxUTF16),
-                   !later.isEmpty, later != nextMarker {
-                    return later
+                // not the field. The field is fully selected at this point, so the fix of that
+                // text would replace all of it. The text is used only when one more copy gives
+                // the same text.
+                var copied: String?
+                for _ in 0..<3 {
+                    let nextMarker = PasteboardBridge.newProbeMarker()
+                    guard PasteboardBridge.setText(nextMarker, transient: true, concealed: true) else { return nil }
+                    let mark = PasteboardBridge.changeCount
+                    guard Keystrokes.sendCommandChord("c", eventDelayMsOverride: chordDelayMs) else { return nil }
+                    let answer = PasteboardBridge.waitForCopy(
+                        marker: nextMarker, baseline: mark, timeoutMs: options.copyTimeoutMs,
+                        maxUTF16: options.maxUTF16)
+                    // No answer to the copy that confirms: the text that came first is the answer.
+                    guard let answer, answer != copied else { return copied }
+                    copied = answer
                 }
-                return copied
+                unsettled = true
+                return nil
             }
 
             text = readWholeField(settleMs: Keystrokes.chordSettleMs, chordDelayMs: nil)
-            if text == nil || text!.isEmpty {
+            if (text == nil || text!.isEmpty) && !unsettled {
                 // One slower retry: spaced-out key events and a longer settle. It is idempotent -
                 // selecting and copying twice changes nothing in the field - and it costs a few
                 // hundred milliseconds only on a read that was going to fail anyway.
@@ -323,7 +391,11 @@ enum TextTarget {
                     settleMs: Keystrokes.slowChordSettleMs, chordDelayMs: Keystrokes.slowKeyEventDelayMs)
             }
             guard let whole = text, !whole.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return cleanup(focusLost ? "Focus changed before TextFix could read the text." : readFailureMessage())
+                if focusLost { return cleanup("Focus changed before TextFix could read the text.") }
+                if unsettled {
+                    return cleanup("That app answers the copy too slowly. Nothing was changed. Try again.")
+                }
+                return cleanup(readFailureMessage())
             }
             text = whole
             mode = .wholeText
@@ -331,6 +403,11 @@ enum TextTarget {
 
         guard let captured = text, !captured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return cleanup("There is no text to fix here.")
+        }
+        // A text that came while a different app or field had the focus is not the text of
+        // this field.
+        guard stillFocused(pid: pid, element: element) else {
+            return cleanup("Focus changed before TextFix could read the text.")
         }
 
         return .captured(TextCapture(
@@ -384,7 +461,9 @@ enum TextTarget {
             }
         }
 
-        return replaceViaPaste(capture: capture, replacement: replacement, beforePaste: beforePaste)
+        return replaceViaPaste(
+            capture: capture, replacement: replacement, requireSameFocus: requireSameFocus,
+            beforePaste: beforePaste)
     }
 
     private static func replaceViaAccessibility(
@@ -398,30 +477,45 @@ enum TextTarget {
     }
 
     private static func replaceViaPaste(
-        capture: TextCapture, replacement: String, beforePaste: () -> Void
+        capture: TextCapture, replacement: String, requireSameFocus: Bool, beforePaste: () -> Void
     ) -> ReplaceOutcome {
+        // The snapshot of a large clipboard is the slow step of a replace. It comes first, and
+        // the focus is checked again after it: the keys below go to the app that has the focus
+        // at that moment, and that can be a different app by then.
+        beforePaste()
+        if requireSameFocus, !stillFocused(pid: capture.appPid, element: capture.element) {
+            return .focusChanged
+        }
+
         // A whole-field capture read through AX never selected anything, so a bare Cmd+V would
         // insert at the caret and leave the original text in place. Select the field first - a pure
         // selection change, which costs the user no undo step.
+        var deselect: (() -> Void)?
         if capture.source == .accessibility && capture.mode == .wholeText {
-            var selected = false
-            if let element = capture.element, let range = capture.fullRange {
-                selected = Ax.setRange(element, kAXSelectedTextRangeAttribute, range)
-            }
-            if !selected {
+            if let element = capture.element, let range = capture.fullRange,
+               Ax.setRange(element, kAXSelectedTextRangeAttribute, range) {
+                let end = CFRange(location: range.location + range.length, length: 0)
+                deselect = { Ax.setRange(element, kAXSelectedTextRangeAttribute, end) }
+            } else {
                 Keystrokes.clearSendBlocked()
                 guard Keystrokes.sendCommandChord("a") else {
                     return Keystrokes.lastSendBlocked ? .blocked : .failed
                 }
                 Keystrokes.sleep(ms: Keystrokes.chordSettleMs)
+                deselect = { collapseSelection(pid: capture.appPid, element: capture.element) }
             }
         }
 
-        beforePaste()
-        guard PasteboardBridge.setText(replacement, transient: true) else { return .failed }
+        // A paste that does not go out must not leave the field fully selected.
+        guard PasteboardBridge.setText(replacement, transient: true) else {
+            deselect?()
+            return .failed
+        }
+        lastPasteCount = PasteboardBridge.changeCount
 
         Keystrokes.clearSendBlocked()
         guard Keystrokes.sendCommandChord("v") else {
+            deselect?()
             return Keystrokes.lastSendBlocked ? .blocked : .failed
         }
         // CGEvent.post has no return value, so a permission revoked since the capture would

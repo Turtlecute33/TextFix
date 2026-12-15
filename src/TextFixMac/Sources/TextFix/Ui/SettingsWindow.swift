@@ -30,6 +30,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// A key typed for a provider that is not the one shown now. It is kept, so a change of the
     /// provider and back does not lose it, and Save stores it with the others.
     private var typedKeys: [AiProvider: String] = [:]
+    /// The login-item state the checkbox showed when the window opened. Save applies the checkbox
+    /// only when the user changed it here, so a change made in System Settings in the meantime is
+    /// kept.
+    private var loginItemShownOn = false
 
     // Controls read back on save.
     private let providerPopUp = Controls.popUp([])
@@ -414,7 +418,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         restorePasteboardCheck.state = config.restorePasteboard ? .on : .off
         accessibilityReadCheck.state = config.useAccessibilityRead ? .on : .off
         notifyCheck.state = config.notifyOnError ? .on : .off
-        loginItemCheck.state = LoginItem.isEnabled ? .on : .off
+        loginItemShownOn = LoginItem.isEnabled
+        loginItemCheck.state = loginItemShownOn ? .on : .off
 
         indicatorPopUp.selectItem(at: {
             switch config.indicatorValue {
@@ -582,36 +587,44 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         // passes through config.json. A key typed for the other provider is stored too.
         var edited = typedKeys
         if apiKeyDirty { edited[provider] = apiKeyField.stringValue }
+        // All keys are checked before one is stored, so a Save that stops at a bad key changes
+        // no stored key. Cancel cannot undo a key that was stored.
+        var keyChanges: [(AiProvider, String)] = []
         for (keyProvider, field) in edited {
-            let name = keyProvider.displayName
             // Typing or pasting into the field while it shows the saved-key placeholder appends to
             // the bullets. No key contains one, so they are dropped instead of being saved as the
             // start of a key that then fails every request.
             let typed = field.replacingOccurrences(of: "•", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if typed.isEmpty && field.contains("•") {
-                // Untouched.
-            } else if typed.isEmpty {
+            if typed.isEmpty && field.contains("•") { continue } // Untouched.
+            if !typed.isEmpty && !Self.looksLikeApiKey(typed) {
+                complain(
+                    "The \(keyProvider.displayName) key does not look like an API key. Paste the whole"
+                    + " key, or clear the field to remove the one you have.")
+                return nil
+            }
+            keyChanges.append((keyProvider, typed))
+        }
+
+        // Before the keys: this is the step that fails most often (an app outside Applications).
+        let wantsLoginItem = loginItemCheck.state == .on
+        if wantsLoginItem != loginItemShownOn, let problem = LoginItem.setEnabled(wantsLoginItem) {
+            complain(problem)
+            return nil
+        }
+
+        for (keyProvider, typed) in keyChanges {
+            let name = keyProvider.displayName
+            if typed.isEmpty {
                 // An emptied field removes the key.
                 guard SecretStore.setApiKey("", for: keyProvider) else {
                     complain("Could not remove the stored \(name) API key. The log has the details.")
                     return nil
                 }
-            } else if !Self.looksLikeApiKey(typed) {
-                complain(
-                    "The \(name) key does not look like an API key. Paste the whole key, or clear the"
-                    + " field to remove the one you have.")
-                return nil
             } else if !SecretStore.setApiKey(typed, for: keyProvider) {
                 complain("Could not save the \(name) API key. The log has the details.")
                 return nil
             }
-        }
-
-        let wantsLoginItem = loginItemCheck.state == .on
-        if wantsLoginItem != LoginItem.isEnabled, let problem = LoginItem.setEnabled(wantsLoginItem) {
-            complain(problem)
-            return nil
         }
 
         return result

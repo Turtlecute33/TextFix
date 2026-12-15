@@ -130,8 +130,9 @@ enum AiClient {
 
     static func fixText(_ userText: String, _ req: AiRequest) async throws -> AiResult {
         // Stamped once, not per attempt: the ZDR downgrade below enters the retry loop a second
-        // time and must not be handed a fresh full budget.
-        let deadline = Date().addingTimeInterval(Double(req.totalBudgetMs) / 1000)
+        // time and must not be handed a fresh full budget. A monotonic clock, as TickCount64 on
+        // Windows: a change of the system clock must not make the budget longer or shorter.
+        let deadline = ContinuousClock.now + .milliseconds(req.totalBudgetMs)
 
         // The two providers share model slugs, and a fact learned on one says nothing about the
         // other, so the provider is part of the key.
@@ -158,6 +159,11 @@ enum AiClient {
 
             for attempt in 0..<maxAttempts {
                 try Task.checkCancellation()
+                // A fallback can come after an error at the end of the budget. Do not send the
+                // text again when too little time is left: that attempt can only time out.
+                if seconds(ContinuousClock.now.duration(to: deadline)) < minBudgetedReadTimeout {
+                    throw lastError ?? AiError(message: "Request timed out")
+                }
                 let started = Date()
                 func elapsedMs() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
                 do {
@@ -217,7 +223,7 @@ enum AiClient {
                 skipBackoff = false
                 // Sleeping past the budget would burn the remaining wait doing nothing, and a
                 // Retry-After longer than the budget can never be honoured anyway.
-                if Date().addingTimeInterval(Double(delayMs) / 1000) >= deadline {
+                if ContinuousClock.now + .milliseconds(delayMs) >= deadline {
                     throw lastError ?? AiError(message: "Request timed out")
                 }
                 if delayMs > 0 {
@@ -263,7 +269,8 @@ enum AiClient {
     // ---- one attempt ----
 
     private static func perform(
-        userText: String, req: AiRequest, enforceZdr: Bool, disableReasoning: Bool, deadline: Date
+        userText: String, req: AiRequest, enforceZdr: Bool, disableReasoning: Bool,
+        deadline: ContinuousClock.Instant
     ) async throws -> String {
         var request = URLRequest(url: req.provider.chatEndpoint)
         request.httpMethod = "POST"
@@ -307,13 +314,14 @@ enum AiClient {
     /// provider that sends keep-alive bytes before its answer could hold one attempt for minutes,
     /// while `requestBudgetMs` promises a wall clock for the full fix. The second task is that
     /// clock.
-    private static func data(for request: URLRequest, deadline: Date) async throws -> (Data, URLResponse) {
+    private static func data(
+        for request: URLRequest, deadline: ContinuousClock.Instant
+    ) async throws -> (Data, URLResponse) {
         try await withThrowingTaskGroup(of: (Data, URLResponse)?.self) { group in
             defer { group.cancelAll() }
             group.addTask { try await session.data(for: request) }
             group.addTask {
-                let remaining = max(deadline.timeIntervalSinceNow, 0)
-                try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                try await Task.sleep(until: deadline, clock: .continuous)
                 return nil
             }
             guard let first = try await group.next(), let answer = first else {
@@ -324,10 +332,15 @@ enum AiClient {
     }
 
     /// Remaining read budget, or the configured timeout when the budget is not binding.
-    private static func effectiveReadTimeout(_ deadline: Date) -> TimeInterval {
-        let remaining = deadline.timeIntervalSinceNow
+    private static func effectiveReadTimeout(_ deadline: ContinuousClock.Instant) -> TimeInterval {
+        let remaining = seconds(ContinuousClock.now.duration(to: deadline))
         if remaining >= readTimeout { return readTimeout }
         return max(remaining, minBudgetedReadTimeout)
+    }
+
+    private static func seconds(_ duration: Duration) -> TimeInterval {
+        let (whole, fraction) = duration.components
+        return Double(whole) + Double(fraction) / 1e18
     }
 
     private static func buildRequestBody(
@@ -407,7 +420,11 @@ enum AiClient {
             throw unusable("API response missing choices")
         }
         let finish = (choices[0] as? [String: Any])?["finish_reason"] as? String
-        Log.debug("Finish reason: \(finish ?? "none")")
+        // Only known values go to the log. The field is free text from the provider, and the log
+        // must never hold text.
+        let known = ["stop", "length", "content_filter", "error", "tool_calls"]
+        let logged = finish.map { known.contains($0) ? $0 : "other" } ?? "none"
+        Log.debug("Finish reason: \(logged)")
         switch finish {
         case "length":
             throw AiError(

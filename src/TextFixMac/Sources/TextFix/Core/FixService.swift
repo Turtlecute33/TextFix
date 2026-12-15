@@ -31,8 +31,17 @@ final class FixService {
     private var pendingRestore: PasteboardSnapshot?
     private var pendingRestoreWork: DispatchWorkItem?
     /// The change count just after the paste, and the text of the paste. A restore that finds
-    /// something different does not write: the user copied in the delay.
-    private var pendingPaste: (count: Int, text: String)?
+    /// something different does not write: the user copied in the delay. `captured` is the text
+    /// of a pasteboard capture: a host that answers a copy late puts it on the pasteboard after
+    /// the paste, and that is not a copy by the user.
+    private var pendingPaste: (count: Int, text: String, captured: String?)?
+
+    /// A capture that failed after it sent a copy, and the work that looks for the late answer.
+    private var lateCopy: (saved: PasteboardSnapshot, count: Int)?
+    private var lateCopyWork: DispatchWorkItem?
+
+    /// The model of a ZDR notice that had to wait. A later fix shows it.
+    private var owedZdrNotice: String?
 
     /// True while an indicator is on screen, so every exit path can take it down again.
     private var indicatorShown = false
@@ -66,6 +75,7 @@ final class FixService {
         // a second restore would silently drop the first - so settle the old one before anything
         // here is allowed near the pasteboard.
         flushPendingRestore()
+        settleLateCopy()
 
         let config = self.config()
         guard actionIndex >= 0, actionIndex < config.actions.count else { return }
@@ -112,7 +122,6 @@ final class FixService {
         let options = CaptureOptions(
             allowSelectAll: action.wholeTextWhenNoSelection,
             skipPasswordFields: config.skipPasswordFields,
-            takeSnapshot: config.restorePasteboard,
             useAccessibilityRead: config.useAccessibilityRead,
             selectionProbeMs: config.selectionProbeMs,
             copyTimeoutMs: config.copyTimeoutMs,
@@ -132,7 +141,8 @@ final class FixService {
         }) {
         case .failed(let message):
             // capture() has already put the pasteboard back; it is the only code that knows how far
-            // the probe got.
+            // the probe got. The app can still answer the copy after that.
+            watchForLateCopy(afterMs: config.copyTimeoutMs)
             hideIndicator()
             notify("Nothing fixed", message, isError: true)
             return
@@ -144,7 +154,9 @@ final class FixService {
         // maxInputLength in config.json means the same thing on both platforms.
         guard captured.text.utf16.count <= config.maxInputLength else {
             hideIndicator()
-            restoreAfterCapture(captured)
+            // No request ran, so there was no time for a copy by the user. The check for one
+            // would fail here: it compares with a text that was read only up to the limit.
+            restoreAfterCapture(captured, checkUserCopy: false)
             notify("Too much text", "That is more than \(config.maxInputLength) characters.", isError: true)
             return
         }
@@ -246,12 +258,18 @@ final class FixService {
         defer {
             // Not while notices are off: the notice is shown one time for each model, and a
             // notice that nobody saw must still come when the user turns them on.
-            if let zdrFallbackModel, !said, config.notifyOnError,
-               AiClient.shouldWarnAboutZdrFallback(zdrFallbackModel) {
-                notify(
-                    "Zero data retention unavailable",
-                    "No zero-retention route for \(zdrFallbackModel). TextFix used a provider that does not keep your text for training.",
-                    isError: false)
+            if let model = zdrFallbackModel ?? owedZdrNotice {
+                if said || !config.notifyOnError {
+                    owedZdrNotice = model
+                } else {
+                    owedZdrNotice = nil
+                    if AiClient.shouldWarnAboutZdrFallback(model) {
+                        notify(
+                            "Zero data retention unavailable",
+                            "No zero-retention route for \(model). TextFix used a provider that does not keep your text for training.",
+                            isError: false)
+                    }
+                }
             }
         }
 
@@ -299,7 +317,7 @@ final class FixService {
             requireSameFocus: config.replaceOnlyIfFocusUnchanged,
             mode: config.replaceModeValue,
             beforePaste: {
-                guard config.restorePasteboard else { return }
+                // Taken also with the restore turned off: a paste that fails puts it back.
                 if restoreTo == nil || self.userCopiedSince(capture) {
                     restoreTo = PasteboardBridge.snapshot()
                 }
@@ -311,12 +329,13 @@ final class FixService {
             // Whether the pasteboard was borrowed is a fact, not something to infer from the
             // configured mode: an Accessibility write that was refused falls back to a paste, and
             // a paste that happened needs the delay whatever asked for it.
-            if let restoreTo, restoreTo.changeCount != PasteboardBridge.changeCount {
+            // With the restore turned off, the fixed text stays on the pasteboard after a paste.
+            if config.restorePasteboard, let restoreTo, restoreTo.changeCount != PasteboardBridge.changeCount {
                 // The paste needs the pasteboard to stay put for a moment: some hosts read it
                 // asynchronously after Cmd+V returns.
                 schedulePasteboardRestore(
                     restoreTo, afterMs: config.pasteboardRestoreDelayMs,
-                    paste: (PasteboardBridge.changeCount, proposed))
+                    paste: (TextTarget.lastPasteCount, proposed, capture.source == .pasteboard ? capture.text : nil))
                 if !restoreTo.complete {
                     tell(
                         "Clipboard partly restored",
@@ -326,6 +345,8 @@ final class FixService {
             }
 
         case .focusChanged, .unconfirmed:
+            // Cmd+A left the whole field selected, and nothing is pasted over it.
+            if outcome == .focusChanged { collapseSelection(of: capture) }
             // Never write into a window the user switched to, or on top of a write that may still
             // land. Hand them the text instead - flagged transient, because a rewrite they never
             // asked to keep has no business being archived by a clipboard manager.
@@ -366,7 +387,7 @@ final class FixService {
     // ---- pasteboard ----
 
     private func schedulePasteboardRestore(
-        _ snapshot: PasteboardSnapshot, afterMs: Int, paste: (count: Int, text: String)
+        _ snapshot: PasteboardSnapshot, afterMs: Int, paste: (count: Int, text: String, captured: String?)
     ) {
         flushPendingRestore()
         pendingRestore = snapshot
@@ -394,12 +415,40 @@ final class FixService {
         pendingPaste = nil
         // The count alone does not tell: a host that reads the paste late can move it. Only a
         // pasteboard that no longer holds the paste is a copy by the user, and that copy stays.
-        if let paste, PasteboardBridge.changeCount != paste.count,
-           PasteboardBridge.text(maxUTF16: paste.text.utf16.count + 1) != paste.text {
-            Log.debug("The pasteboard changed after the paste; left as it is")
-            return
+        if let paste, PasteboardBridge.changeCount != paste.count {
+            let limit = max(paste.text.utf16.count, paste.captured?.utf16.count ?? 0) + 1
+            let now = PasteboardBridge.text(maxUTF16: limit)
+            if now != paste.text, paste.captured == nil || now != paste.captured {
+                Log.debug("The pasteboard changed after the paste; left as it is")
+                return
+            }
         }
         PasteboardBridge.restoreOrClear(snapshot)
+    }
+
+    /// A capture that failed can get its answer late: the app copies after TextFix put the
+    /// pasteboard back, and the text of the field is then what the user holds. So TextFix looks
+    /// one more time, after the time that a copy gets, and puts the snapshot back again.
+    private func watchForLateCopy(afterMs: Int) {
+        guard let late = TextTarget.takeLateCopy() else { return }
+        settleLateCopy()
+        lateCopy = late
+        let work = DispatchWorkItem { [weak self] in self?.settleLateCopy() }
+        lateCopyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(max(afterMs, 1)) / 1000, execute: work)
+    }
+
+    private func settleLateCopy() {
+        lateCopyWork?.cancel()
+        lateCopyWork = nil
+        guard let late = lateCopy else { return }
+        lateCopy = nil
+        // Only a text: the copy that TextFix sent gives a text. A picture or a file that came
+        // in this time is a copy by the user.
+        if PasteboardBridge.changeCount != late.count, PasteboardBridge.holdsText {
+            Log.debug("An app answered a copy late; the pasteboard is put back again")
+            PasteboardBridge.restoreOrClear(late.saved)
+        }
     }
 
     private func restorePasteboardNow(_ snapshot: PasteboardSnapshot?) {
@@ -410,10 +459,10 @@ final class FixService {
     /// Puts the pasteboard back after a capture that ended without a paste - unless something new
     /// landed on it while the request was out. That is most likely the user copying something,
     /// and it is now what they are holding; the older snapshot would overwrite it.
-    private func restoreAfterCapture(_ capture: TextCapture?) {
+    private func restoreAfterCapture(_ capture: TextCapture?, checkUserCopy: Bool = true) {
         collapseSelection(of: capture)
         guard let capture, let saved = capture.saved else { return }
-        guard !userCopiedSince(capture) else {
+        guard !checkUserCopy || !userCopiedSince(capture) else {
             Log.debug("The pasteboard changed during the request; left as it is")
             return
         }
@@ -424,9 +473,8 @@ final class FixService {
     /// selected, the next key that the user types would replace all of it. Only the pasteboard
     /// path sends Cmd+A; the Accessibility read selects nothing.
     private func collapseSelection(of capture: TextCapture?) {
-        guard let capture, capture.mode == .wholeText, capture.source == .pasteboard,
-              TextTarget.stillFocused(pid: capture.appPid, element: capture.element) else { return }
-        Keystrokes.collapseSelection()
+        guard let capture, capture.mode == .wholeText, capture.source == .pasteboard else { return }
+        TextTarget.collapseSelection(pid: capture.appPid, element: capture.element)
     }
 
     /// True when the pasteboard holds something new that is not the text of the capture.
@@ -482,6 +530,7 @@ final class FixService {
         // Settled rather than discarded: a quit inside the restore delay would otherwise leave the
         // user holding our output instead of whatever they had copied.
         flushPendingRestore()
+        settleLateCopy()
     }
 }
 
