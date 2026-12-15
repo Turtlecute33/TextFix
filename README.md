@@ -109,7 +109,8 @@ See the [Linux guide](src/TextFixLinux/README.md) for dependency commands, behav
 
 Use the dedicated `TextFix-omarchy-x64.zip` / `TextFix-omarchy-arm64.zip` archives, or install
 `TextFix-omarchy-x64.pkg.tar.zst` with `sudo pacman -U ./TextFix-omarchy-x64.pkg.tar.zst`.
-The Arch package tracks dependencies and adds the launcher entry. From a source checkout:
+The Arch package tracks dependencies and adds the launcher entry. After you upgrade the package,
+run `textfix quit` one time: the next shortcut starts the new version. From a source checkout:
 
 ```sh
 cd packaging/omarchy
@@ -151,7 +152,10 @@ press or a layer key to F13 in VIA, bind it here, and you have a dedicated Fix k
 collide with an application shortcut.
 
 A bare letter or digit is rejected on purpose - claiming `A` globally would break typing everywhere
-on the machine.
+on the machine. On Windows, a `Ctrl+Alt` hotkey is also rejected when its key types a character with
+AltGr on one of your keyboard layouts: Windows sends AltGr as Ctrl+Alt, so the hotkey would take
+that character away in every application (the euro sign on `Ctrl+Alt+E`, for example). `Alt+F4` is
+rejected too.
 
 Defaults are `Ctrl+Alt+J` on Windows and `Ctrl+Opt+J` on macOS. Linux shortcuts are configured
 by your desktop; the Omarchy examples use `Ctrl+Alt+J` and `Ctrl+Alt+K`, on key press.
@@ -195,14 +199,21 @@ anything else is what the application copied. Only in the first case does it pre
 
 **TextFix waits for your fingers.** The hotkey is still down when Windows reports it, and a
 synthesised Ctrl+C on top of held keys is not reliable. TextFix waits until you let go, for 0.6 s
-at most, before it copies. A key that you tap, such as F13, adds no wait.
+at most, before it copies. A key that you tap, such as F13, adds no wait. If the letter of the
+hotkey is still down after that time, TextFix stops and tells you: a copy sent then would let the
+held key type into your text. If the focus moved during the wait, TextFix stops too.
 
-**A selection with no text is refused.** If the copy gives a picture or a file and no text,
-TextFix stops there. It does not press Ctrl+A, which would replace the whole document.
+**A selection with no text is refused.** If the copy gives a picture, a file or only spaces and no
+text, TextFix stops there. It does not press Ctrl+A, which would replace the whole document.
+
+**The whole field is read two times.** After Ctrl+A, a slow application can still answer the first
+copy, with only your selection. TextFix copies one more time and uses the text only when the two
+copies are the same, so a fix of the selection is never pasted over the whole field.
 
 **The field is not left selected.** When Ctrl+A selected the whole field and nothing is pasted
 (an error, a cancel, no change), TextFix presses the Right arrow, so the next key that you type
-does not replace all the text.
+does not replace all the text. If you moved to a different window in that time, the key goes to
+the field as a message on Windows, and to the application in the background on macOS.
 
 **Leave the field alone while TextFix works.** TextFix checks that the same window and control
 still have the focus, but on this path it cannot see a click or typing inside that control. If you
@@ -227,6 +238,10 @@ through Universal Clipboard.
 
 If you copy something else while a fix is running, that is what you get back afterwards, not the
 older clipboard.
+
+A fix that fails or that you cancel also puts your clipboard back, even with `restoreClipboard`
+turned off: that setting is only for the time after a paste. If an application answers the copy
+after TextFix gave up on it, TextFix puts your clipboard back one more time.
 
 A restore that is still waiting on its timer is always settled before anything else touches the
 clipboard - a second fix, a cancel, or quitting the agent. That is what stops a quick second press,
@@ -442,8 +457,10 @@ may read its key. Enter your login password and choose **Always Allow**. If you 
 **"TextFix does not work in terminal windows."** On purpose - see Privacy. Fix the text in an
 editor and paste it into the terminal.
 
-**"Settings not read."** `config.json` has a syntax error, so TextFix runs on its defaults. Fix the
-file and restart the agent, or save settings: the unreadable file is kept as `config.json.bad`.
+**"Settings not read."** `config.json` has a syntax error or a value of the wrong type, for example
+`"true"` in quotes. Windows then runs on its defaults. macOS and Linux use the defaults only for
+the values that they could not read. Fix the file and restart the agent, or save settings: the
+unreadable file is kept as `config.json.bad`.
 
 **"Another app already owns" that hotkey.** Something registered it first. Pick a different
 combination, or an F13-F24 key.
@@ -453,7 +470,11 @@ Windows does not let a normal-rights program type into it. Nothing to fix from t
 running TextFix elevated too, which is a bigger tradeoff than it looks.
 
 **A selection got treated as the whole field.** A few applications are slow to answer the copy. Raise
-`selectionProbeMs`.
+`selectionProbeMs`. TextFix then fixes the whole field, not only the selection; it does not paste
+the fix of the selection over the field.
+
+**"That app answers the copy too slowly."** Each copy of the whole field gave a different text, so
+TextFix changed nothing. Try again, or select the text first.
 
 **In VS Code the whole line gets fixed when nothing is selected.** VS Code copies the current line on
 copy with an empty selection, so from outside it is indistinguishable from a selection.
